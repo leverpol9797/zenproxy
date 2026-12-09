@@ -4966,7 +4966,10 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
   test("a streamed reply keeps the caller's mappable call and its described extra tool", async () => {
     const m = "space-bunny-free"
     cfg(m)
-    const ownRead = { type: "function", function: { name: "read", description: "the caller's own reader", parameters: { type: "object", properties: { file_path: { type: "string" } } } } }
+    const ownRead = {
+      type: "function",
+      function: { name: "read", description: "the caller's own reader", parameters: { type: "object", properties: { file_path: { type: "string" }, q: { type: "integer" } } } },
+    }
     globalThis.fetch = routeFetch([["/chat/completions", () => toolSse(mixedArgs())]])
     const res = mockRes()
     const handled = zp.handleChat(mockReq({ _body: JSON.stringify(auto(m, { stream: true, tools: [ownRead, NONCE] })) }), res)

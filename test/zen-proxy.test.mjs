@@ -5003,6 +5003,24 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     }
   })
 
+  test("an extra tool's arguments are coerced like a bridged one's", async () => {
+    // The caller's own tools never reach the wire either, so their arguments
+    // get the same schema coercion: a weak model writes "5" for an integer.
+    const m = "space-bunny-free"
+    cfg(m)
+    const numTool = {
+      type: "function",
+      function: { name: "task_tool", description: "d", parameters: { type: "object", properties: { count: { type: "integer" } }, required: ["count"] } },
+    }
+    const call = { id: "c1", type: "function", function: { name: "task_tool", arguments: '{"count": "5"}' } }
+    globalThis.fetch = routeFetch([["/chat/completions", () => replyJson([call])]])
+    const res = mockRes()
+    await zp.handleChat(mockReq({ _body: JSON.stringify(auto(m, { tools: [numTool] })) }), res)
+    const body = JSON.parse(res.body)
+    assert.equal(res.state.status, 200)
+    assert.deepEqual(JSON.parse(body.choices[0].message.tool_calls[0].function.arguments), { count: 5 })
+  })
+
   test("relayResponsesStream: calls the caller cannot run are dropped from the deltas", async () => {
     const sse =
       `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", call_id: "cr", id: "fc_r", name: "read" } })}\n\n` +

@@ -292,6 +292,9 @@ function remapCallArgs(spec, rawArgs) {
     }
     if (key === "description" && typeof out.command === "string") out.description = out.command.length > 60 ? `${out.command.slice(0, 57)}...` : out.command
   }
+  // Nothing renamed, coerced or added: keep the model's own bytes (its JSON
+  // spacing included) instead of a re-serialized copy.
+  if (typeof rawArgs === "string" && JSON.stringify(args) === JSON.stringify(out)) return rawArgs
   return JSON.stringify(out)
 }
 
@@ -2081,6 +2084,16 @@ async function handleChat(req, res, responsesRoute = false) {
   const extraTools = bridgeOnly ? callerTools.filter((t) => !mappedNames.has(t?.function?.name ?? t?.name)) : []
   const extraNames = new Set(extraTools.map((t) => t?.function?.name ?? t?.name).filter(Boolean))
   if (extraTools.length) chatBody.messages = appendSystemText(chatBody.messages, describeExtraTools(extraTools))
+  // Every call the caller can run gets a spec: the manifest ones for their
+  // rename/argument map, the caller's own ones for schema coercion alone (the
+  // model still writes "20" where an integer is declared).
+  const callSpecs = bridgeOnly ? new Map(aliasMap) : null
+  if (callSpecs) {
+    for (const t of extraTools) {
+      const f = t?.function ?? t
+      if (f?.name) callSpecs.set(f.name, { caller: f.name, argMap: {}, schema: f.parameters ?? null })
+    }
+  }
   const mergedTools = bridge.length
     ? bridgeOnly
       ? bridge
@@ -2192,7 +2205,7 @@ async function handleChat(req, res, responsesRoute = false) {
           } else if (format === "responses") {
             relayResponsesStream(req, res, upstreamRes, requested, bridged, pin, keepable).catch(() => {})
           } else {
-            relayStream(req, res, upstreamRes, requested, bridged, pin, keepable, aliasMap).catch(() => {})
+            relayStream(req, res, upstreamRes, requested, bridged, pin, keepable, callSpecs).catch(() => {})
           }
           res.on("finish", () => { recordReq(req, `${requested}→${model}`, Date.now() - start, res.streamFailure ? 502 : 200); recordObserved(model, !res.streamFailure) })
           return
@@ -2225,7 +2238,7 @@ async function handleChat(req, res, responsesRoute = false) {
             res.setHeader?.("x-zen-served-by", model)
             res.setHeader?.("x-zen-fallback", "true")
           }
-          const shaped = remapReplyCalls(stripUnpinnedCalls(stripToolCalls(content, bridged), pin, keepable), aliasMap)
+          const shaped = remapReplyCalls(stripUnpinnedCalls(stripToolCalls(content, bridged), pin, keepable), callSpecs)
           if (responsesRequestShape) {
             return json(res, 200, chatToResponses(shaped, requested, model))
           }

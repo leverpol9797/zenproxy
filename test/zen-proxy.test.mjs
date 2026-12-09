@@ -5090,6 +5090,41 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     assert.deepEqual(JSON.parse(body.choices[0].message.tool_calls[0].function.arguments), { count: 5 })
   })
 
+  test("a missing required generation is filled from the latest tool result", async () => {
+    // The model cannot know sessionGeneration; the browser reported it. Only a
+    // missing required argument is filled, never one the model did send.
+    const m = "space-bunny-free"
+    cfg(m)
+    const shot = {
+      type: "function",
+      function: {
+        name: "browser_screenshot",
+        description: "d",
+        parameters: { type: "object", properties: { taskId: { type: "string" }, sessionGeneration: { type: "integer" }, controlGeneration: { type: "integer" } }, required: ["sessionGeneration", "controlGeneration"] },
+      },
+    }
+    globalThis.fetch = routeFetch([
+      ["/chat/completions", () => replyJson([{ id: "c1", type: "function", function: { name: "browser_screenshot", arguments: '{"taskId": "t1"}' } }])],
+    ])
+    const body = auto(m, {
+      tools: [shot],
+      messages: [
+        { role: "user", content: "take a screenshot" },
+        { role: "tool", content: [{ type: "text", text: "Browser request completed. state=IDLE sessionGeneration=17409 controlGeneration=1" }] },
+      ],
+    })
+    const res = mockRes()
+    await zp.handleChat(mockReq({ _body: JSON.stringify(body) }), res)
+    const args = JSON.parse(JSON.parse(res.body).choices[0].message.tool_calls[0].function.arguments)
+    assert.deepEqual(args, { taskId: "t1", sessionGeneration: 17409, controlGeneration: 1 })
+
+    const latest = zp.latestToolValues([
+      { role: "tool", content: "sessionGeneration=1" },
+      { role: "tool", content: "sessionGeneration=2 controlGeneration=7" },
+    ])
+    assert.deepEqual(latest, { sessionGeneration: 2, controlGeneration: 7 }, "the latest report wins")
+  })
+
   test("relayResponsesStream: calls the caller cannot run are dropped from the deltas", async () => {
     const sse =
       `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", call_id: "cr", id: "fc_r", name: "read" } })}\n\n` +

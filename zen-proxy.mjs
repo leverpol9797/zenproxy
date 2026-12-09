@@ -300,6 +300,13 @@ function remapCallArgs(spec, rawArgs) {
       out[key] = prop.default
       continue
     }
+    // A generation (or any id) the tool itself reported earlier in this
+    // conversation: the model cannot guess it, but the tool result carries it
+    // as `sessionGeneration=17409`. Never overwrites a value the model sent.
+    if (spec.fill && spec.fill[key] !== undefined) {
+      out[key] = spec.fill[key]
+      continue
+    }
     if (key === "description" && typeof out.command === "string") out.description = out.command.length > 60 ? `${out.command.slice(0, 57)}...` : out.command
   }
   // Nothing renamed, coerced or added: keep the model's own bytes (its JSON
@@ -441,6 +448,27 @@ function appendSystemText(messages, text) {
   else content = text
   const out = [...messages]
   out[at] = { ...messages[at], content }
+  return out
+}
+
+// The latest `name=value` pairs a tool result in this conversation reported
+// (browser tools answer with `state=IDLE sessionGeneration=16385
+// controlGeneration=1`). Later messages win, so a generation from after the
+// last browser restart is the one offered back to a call that omitted it.
+const FILL_ARG_RE = /\b([A-Za-z][A-Za-z0-9_]*)=(\d{1,15})\b/g
+function latestToolValues(messages) {
+  const out = {}
+  for (const m of Array.isArray(messages) ? messages : []) {
+    const parts = Array.isArray(m?.content) ? m.content : [{ text: m?.content }]
+    for (const part of parts) {
+      const text = typeof part?.text === "string" ? part.text : ""
+      if (!text) continue
+      for (const match of text.matchAll(FILL_ARG_RE)) {
+        const name = match[1]
+        if (name === "sessionGeneration" || name === "controlGeneration") out[name] = Number(match[2])
+      }
+    }
+  }
   return out
 }
 
@@ -2127,6 +2155,10 @@ async function handleChat(req, res, responsesRoute = false) {
       const f = t?.function ?? t
       if (f?.name) callSpecs.set(f.name, { caller: f.name, argMap: {}, schema: f.parameters ?? null })
     }
+    // Every spec can see what earlier tool results reported, for the required
+    // arguments the model left out.
+    const fill = latestToolValues(chatBody.messages)
+    if (Object.keys(fill).length) for (const spec of callSpecs.values()) spec.fill = fill
   }
   const mergedTools = bridge.length
     ? bridgeOnly
@@ -4650,6 +4682,7 @@ export {
   toBool,
   identityFor,
   remintIdentity,
+  latestToolValues,
   sessionFor,
   SESSION_MAX_AGE_MS,
   MAX_BODY,

@@ -3072,6 +3072,28 @@ describe("opencode tool bridge", () => {
     assert.deepEqual(JSON.parse(zp.remapCallArgs(spec, JSON.stringify({ path: "/f", limit: 5 }))), { file_path: "/f", limit: 5 })
   })
 
+  test("bridge arguments are coerced to the caller's declared types", () => {
+    // What a weak model actually sent to the browser tools: strings where the
+    // schema wants integers and booleans.
+    const spec = {
+      caller: "browser_task",
+      argMap: {},
+      schema: {
+        properties: { durationMs: { type: "integer" }, thumbnail: { type: "boolean" }, taskId: { type: "string" }, tags: { type: "array" }, meta: { type: "object" } },
+        required: [],
+      },
+    }
+    const args = JSON.parse(
+      zp.remapCallArgs(spec, JSON.stringify({ durationMs: "120000", thumbnail: "true", taskId: 7, tags: '["a"]', meta: '{"k":1}' })),
+    )
+    assert.deepEqual(args, { durationMs: 120000, thumbnail: true, taskId: "7", tags: ["a"], meta: { k: 1 } })
+  })
+
+  test("a required argument with a schema default is filled", () => {
+    const spec = { caller: "x", argMap: {}, schema: { properties: { mode: { type: "string", default: "auto" } }, required: ["mode"] } }
+    assert.deepEqual(JSON.parse(zp.remapCallArgs(spec, "{}")), { mode: "auto" })
+  })
+
   test("the preamble's model identity is rewritten to the requested model", () => {
     // The captured preamble names opencode's own Big Pickle; a model asked
     // "which model are you?" answers from it. The gate takes the section

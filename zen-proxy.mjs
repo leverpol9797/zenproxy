@@ -221,6 +221,46 @@ function bridgeAliasMap(callerTools) {
 
 // One call's arguments rewritten for the caller's schema: rename known keys,
 // and drop keys the caller's schema forbids (additionalProperties: false).
+// A value the model wrote in the wrong JSON type (a number as "120000", a
+// boolean as "true", a nested array as its JSON text) is coerced to what the
+// caller's schema declares. The model only ever saw a text summary of the
+// schema, so this is the difference between a browser tool that runs and one
+// that answers `"durationMs" must be an integer`.
+function coerceToSchema(value, schema) {
+  if (value == null || !schema || typeof schema !== "object") return value
+  const t = Array.isArray(schema.type) ? schema.type[0] : schema.type
+  if (t === "integer" || t === "number") {
+    if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) {
+      const n = Number(value)
+      return t === "integer" ? Math.trunc(n) : n
+    }
+    return value
+  }
+  if (t === "boolean") {
+    if (value === "true") return true
+    if (value === "false") return false
+    return value
+  }
+  if (t === "array" && typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value)
+      if (Array.isArray(parsed)) return parsed
+    } catch {}
+    return value
+  }
+  if (t === "object" && typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value)
+      if (parsed && typeof parsed === "object") return parsed
+    } catch {}
+    return value
+  }
+  if (t === "string" && typeof value !== "string") {
+    return typeof value === "object" ? JSON.stringify(value) : String(value)
+  }
+  return value
+}
+
 function remapCallArgs(spec, rawArgs) {
   if (!spec) return rawArgs
   let args
@@ -236,20 +276,21 @@ function remapCallArgs(spec, rawArgs) {
   for (const [k, v] of Object.entries(args)) {
     const key = spec.argMap[k] ?? k
     if (strict && !(key in props)) continue
-    out[key] = v
+    out[key] = props[key] ? coerceToSchema(v, props[key]) : v
   }
   // A required argument the manifest's schema does not have (DSH's bash wants
   // a `description` the opencode shell never asks for) would fail the call on
-  // arrival. Fill it from what the call does carry, or with the type's zero.
+  // arrival. Fill it from the schema's default, or from what the call does
+  // carry. Anything else is left missing on purpose: a zero-filled generation
+  // or token budget would be a worse lie than the missing-property error.
   for (const key of Array.isArray(spec.schema?.required) ? spec.schema.required : []) {
     if (key in out) continue
-    const type = props[key]?.type
+    const prop = props[key]
+    if (prop?.default !== undefined) {
+      out[key] = prop.default
+      continue
+    }
     if (key === "description" && typeof out.command === "string") out.description = out.command.length > 60 ? `${out.command.slice(0, 57)}...` : out.command
-    else if (type === "string") out[key] = ""
-    else if (type === "number" || type === "integer") out[key] = 0
-    else if (type === "boolean") out[key] = false
-    else if (type === "array") out[key] = []
-    else if (type === "object") out[key] = {}
   }
   return JSON.stringify(out)
 }

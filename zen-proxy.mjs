@@ -237,8 +237,14 @@ function coerceToSchema(value, schema) {
     return value
   }
   if (t === "boolean") {
-    if (value === "true") return true
-    if (value === "false") return false
+    // Models write booleans every way there is: "true", "True", 1, "yes".
+    if (typeof value === "boolean") return value
+    if (typeof value === "number") return value !== 0
+    if (typeof value === "string") {
+      const v = value.trim().toLowerCase()
+      if (v === "true" || v === "1" || v === "yes") return true
+      if (v === "false" || v === "0" || v === "no" || v === "") return false
+    }
     return value
   }
   if (t === "array" && typeof value === "string") {

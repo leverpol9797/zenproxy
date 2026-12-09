@@ -3129,9 +3129,10 @@ describe("opencode tool bridge", () => {
       },
     }
     const args = JSON.parse(
-      zp.remapCallArgs(spec, JSON.stringify({ durationMs: "120000", thumbnail: "true", taskId: 7, tags: '["a"]', meta: '{"k":1}' })),
+      zp.remapCallArgs(spec, JSON.stringify({ durationMs: "120000", thumbnail: "True", taskId: 7, tags: '["a"]', meta: '{"k":1}' })),
     )
-    assert.deepEqual(args, { durationMs: 120000, thumbnail: true, taskId: "7", tags: ["a"], meta: { k: 1 } })
+    assert.deepEqual(args, { durationMs: 120000, thumbnail: true, taskId: "7", tags: ["a"], meta: { k: 1 } }, "a capitalised boolean is still a boolean")
+    assert.equal(JSON.parse(zp.remapCallArgs(spec, JSON.stringify({ thumbnail: 1 }))).thumbnail, true)
   })
 
   test("a required argument with a schema default is filled", () => {

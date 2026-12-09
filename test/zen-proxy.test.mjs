@@ -3113,7 +3113,11 @@ describe("opencode tool bridge", () => {
   })
 
   test("bridge arguments for a read are renamed to file_path", () => {
-    const spec = { caller: "read", argMap: { path: "file_path" }, schema: { properties: { file_path: { type: "string" } }, required: ["file_path"] } }
+    const spec = {
+      caller: "read",
+      argMap: { path: "file_path" },
+      schema: { properties: { file_path: { type: "string" }, limit: { type: "integer" } }, required: ["file_path"] },
+    }
     assert.deepEqual(JSON.parse(zp.remapCallArgs(spec, JSON.stringify({ path: "/f", limit: 5 }))), { file_path: "/f", limit: 5 })
   })
 
@@ -3133,6 +3137,22 @@ describe("opencode tool bridge", () => {
     )
     assert.deepEqual(args, { durationMs: 120000, thumbnail: true, taskId: "7", tags: ["a"], meta: { k: 1 } }, "a capitalised boolean is still a boolean")
     assert.equal(JSON.parse(zp.remapCallArgs(spec, JSON.stringify({ thumbnail: 1 }))).thumbnail, true)
+  })
+
+  test("arguments the caller's schema does not declare are dropped", () => {
+    // browser_wait takes no controlGeneration; a model that sends one gets the
+    // whole call refused ("args contains an unsupported field").
+    const spec = {
+      caller: "browser_wait",
+      argMap: {},
+      schema: { properties: { sessionGeneration: { type: "integer" }, condition: { type: "string" } }, required: ["sessionGeneration", "condition"] },
+    }
+    assert.deepEqual(JSON.parse(zp.remapCallArgs(spec, JSON.stringify({ sessionGeneration: 7, condition: "load", controlGeneration: "1" }))), {
+      sessionGeneration: 7,
+      condition: "load",
+    })
+    const open = { ...spec, schema: { ...spec.schema, additionalProperties: true } }
+    assert.equal(JSON.parse(zp.remapCallArgs(open, JSON.stringify({ condition: "load", extra: 1 }))).extra, 1, "an explicitly open schema keeps extras")
   })
 
   test("a required argument with a schema default is filled", () => {

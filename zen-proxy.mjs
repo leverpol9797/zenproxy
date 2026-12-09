@@ -277,7 +277,11 @@ function remapCallArgs(spec, rawArgs) {
   }
   if (!args || typeof args !== "object") return rawArgs
   const props = spec.schema?.properties ?? {}
-  const strict = spec.schema?.additionalProperties === false
+  // A key the caller's schema does not declare is model noise (a generation
+  // copied onto a tool that takes none of it) and DSH rejects the whole call
+  // for it: "args contains an unsupported field". Only a schema that explicitly
+  // opens itself (additionalProperties: true) keeps unknown keys.
+  const strict = spec.schema?.additionalProperties !== true && Object.keys(props).length > 0
   const out = {}
   for (const [k, v] of Object.entries(args)) {
     const key = spec.argMap[k] ?? k

@@ -368,7 +368,7 @@ function describeExtraTools(tools) {
   if (!lines.length) return ""
   return [
     "# Additional tools",
-    "Besides the tools declared in the API, these tools exist in this session. They are not in the API tool list, but call them exactly like any other tool, by their exact name and arguments. Required arguments are marked *.",
+    "Besides the tools declared in the API, these tools exist in this session. They are not in the API tool list, and they are NOT reached through the `execute` tool: call them directly, exactly like any other tool, by their exact name and arguments. Required arguments are marked *.",
     ...lines,
   ].join("\n")
 }

@@ -331,6 +331,65 @@ function injectPreamble(messages, model = null) {
   return [{ role: "system", content: preamble }, ...messages]
 }
 
+// A nested schema in one line: property names, which are required (*), enums
+// and array item shapes. The model has no tool declaration to read, so this is
+// the only description of a tool's arguments it gets.
+function schemaBrief(schema, depth = 0) {
+  if (!schema || typeof schema !== "object" || depth > 2) return "any"
+  const t = schema.type
+  if (t === "array") return `array<${schemaBrief(schema.items, depth + 1)}>`
+  if (t === "object" && schema.properties && typeof schema.properties === "object") {
+    const required = new Set(Array.isArray(schema.required) ? schema.required : [])
+    const inner = Object.entries(schema.properties)
+      .map(([k, v]) => `${k}${required.has(k) ? "*" : ""}: ${schemaBrief(v, depth + 1)}`)
+      .join(", ")
+    return `{${inner}}`
+  }
+  if (Array.isArray(t)) return t.join("|")
+  if (t === "string" && Array.isArray(schema.enum)) return `enum(${schema.enum.slice(0, 8).join("|")})`
+  return t ?? "any"
+}
+
+// A caller's own tools never reach the wire in bridge-only mode (the gate takes
+// only opencode's manifest), so the model has never heard of the ones that have
+// no manifest counterpart. Describe them in the system text instead: the model
+// can still emit a call by name, and the reply layer passes those through
+// unchanged. One line per tool plus a compact schema, so a caller with twenty
+// tools does not bury its own prompt.
+function describeExtraTools(tools) {
+  const lines = []
+  for (const t of Array.isArray(tools) ? tools : []) {
+    const f = t?.function ?? t
+    if (typeof f?.name !== "string" || !f.name) continue
+    const desc = String(f.description ?? "").replace(/\s+/g, " ").trim()
+    lines.push(`- ${f.name}${desc ? `: ${desc.slice(0, 300)}` : ""}`)
+    if (f.parameters && typeof f.parameters === "object") lines.push(`  schema: ${schemaBrief(f.parameters)}`)
+  }
+  if (!lines.length) return ""
+  return [
+    "# Additional tools",
+    "Besides the tools declared in the API, these tools exist in this session. They are not in the API tool list, but call them exactly like any other tool, by their exact name and arguments. Required arguments are marked *.",
+    ...lines,
+  ].join("\n")
+}
+
+// Append text to the first system message (or open one), keeping the caller's
+// own system text in place ahead of it.
+function appendSystemText(messages, text) {
+  if (!text) return messages
+  if (!Array.isArray(messages)) return messages
+  const at = messages.findIndex((m) => m?.role === "system")
+  if (at < 0) return [{ role: "system", content: text }, ...messages]
+  const cur = messages[at].content
+  let content
+  if (typeof cur === "string") content = cur ? `${cur}\n\n${text}` : text
+  else if (Array.isArray(cur)) content = [...cur, { type: "text", text }]
+  else content = text
+  const out = [...messages]
+  out[at] = { ...messages[at], content }
+  return out
+}
+
 // An opencode tool call rewritten as the caller's tool call.
 function remapAgentTool(name, rawArgs) {
   const spec = AGENT_TOOL_MAP[name]
@@ -1965,6 +2024,13 @@ async function handleChat(req, res, responsesRoute = false) {
   const manifestNames = new Set(bridge.map((t) => t?.function?.name))
   const bridgeOnly = bridge.length > 0 && !responsesRequestShape
   const aliasMap = bridgeOnly ? bridgeAliasMap(callerTools) : null
+  // Tools of the caller that the manifest cannot carry: they never reach the
+  // wire, so the model is told about them in the system text and their calls
+  // are let through by name (see describeExtraTools).
+  const mappedNames = new Set([...(aliasMap?.values() ?? [])].map((spec) => spec.caller))
+  const extraTools = bridgeOnly ? callerTools.filter((t) => !mappedNames.has(t?.function?.name ?? t?.name)) : []
+  const extraNames = new Set(extraTools.map((t) => t?.function?.name ?? t?.name).filter(Boolean))
+  if (extraTools.length) chatBody.messages = appendSystemText(chatBody.messages, describeExtraTools(extraTools))
   const mergedTools = bridge.length
     ? bridgeOnly
       ? bridge
@@ -1980,7 +2046,7 @@ async function handleChat(req, res, responsesRoute = false) {
   // tool-carrying caller keeps its calls, minus any manifest ones it has no
   // equivalent for — the relay layers drop those.
   const bridged = bridge.length > 0 && !callerTools.length
-  const keepable = bridged ? null : bridgeOnly ? (raw) => aliasMap.has(raw) : keepableFor(callerTools, false)
+  const keepable = bridged ? null : bridgeOnly ? (raw) => aliasMap.has(raw) || extraNames.has(raw) : keepableFor(callerTools, false)
   for (const model of candidates) {
     const chosen = model === candidates[0]
     used = model
@@ -2794,11 +2860,12 @@ function stripUnpinnedCalls(content, pin, keepable = null) {
   return content
 }
 
-// The wire only ever carried opencode's manifest, so every call that survived
-// the filters names a manifest tool. Give the caller back its own tool: rename
-// the call and rewrite its arguments for the caller's schema. Calls with no
-// caller counterpart are dropped (`keepable` already filtered most of them; a
-// call to a manifest tool the caller lacks has nothing to run it).
+// The wire only ever carried opencode's manifest, so a call that survived the
+// filters either names a manifest tool or one of the caller's own tools that
+// was described in the system text instead. Give the caller back its own tool:
+// rename the manifest call and rewrite its arguments for the caller's schema;
+// a call that already carries the caller's name is left exactly as the model
+// wrote it.
 function remapReplyCalls(content, aliasMap) {
   if (!aliasMap?.size || !content || typeof content !== "object") return content
   for (const choice of content?.choices ?? []) {
@@ -2808,7 +2875,12 @@ function remapReplyCalls(content, aliasMap) {
     for (const tc of body.tool_calls) {
       const raw = tc?.function?.name ?? tc?.name
       const spec = aliasMap.get(raw)
-      if (!spec) continue
+      if (!spec) {
+        // Not a manifest call: the caller's own tool, described in the system
+        // text. Its arguments are already in the caller's vocabulary.
+        kept.push(tc)
+        continue
+      }
       if (tc.function) {
         tc.function.name = spec.caller
         tc.function.arguments = remapCallArgs(spec, tc.function.arguments)
@@ -4434,6 +4506,8 @@ export {
   chatToAnthropic,
   anthropicError,
   remapAgentTool,
+  describeExtraTools,
+  appendSystemText,
   identityPreamble,
   bridgeAliasMap,
   remapCallArgs,

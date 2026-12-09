@@ -4794,7 +4794,7 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     { index: 1, name: "client_nonce_lookup", args: ["{}"] },
   ]
 
-  test("a collected reply keeps the caller's mappable call and loses the rest", async () => {
+  test("a collected reply keeps the caller's mappable call and its described extra tool", async () => {
     const m = "space-bunny-free"
     cfg(m)
     let sent = null
@@ -4812,9 +4812,13 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     await zp.handleChat(mockReq({ _body: JSON.stringify(auto(m, { tools: [ownRead, NONCE] })) }), res)
     const body = JSON.parse(res.body)
     assert.equal(res.state.status, 200)
-    assert.deepEqual(body.choices[0].message.tool_calls.map((t) => t.function.name), ["read"], "the manifest call maps back to the caller's read; the caller-only tool was never offered")
+    assert.deepEqual(body.choices[0].message.tool_calls.map((t) => t.function.name), ["read", "client_nonce_lookup"], "the manifest call maps back to read, and the caller-only tool passes by name")
     assert.equal(body.choices[0].finish_reason, "tool_calls", "a call survived, the claim stands")
     assert.deepEqual(sent.tools.map((t) => t.function.name), manifestNames(), "the wire carried the manifest alone")
+    const system = sent.messages.find((x) => x.role === "system").content
+    assert.match(system, /# Additional tools/)
+    assert.match(system, /client_nonce_lookup/, "the caller-only tool is described to the model")
+    assert.doesNotMatch(system, /^- read/m, "the bridged read is not described twice")
   })
 
   test("a collected reply that got only an unrunnable call ends stop with no tool_calls", async () => {
@@ -4871,7 +4875,7 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     )
   })
 
-  test("a streamed reply keeps the caller's mappable call and loses the rest", async () => {
+  test("a streamed reply keeps the caller's mappable call and its described extra tool", async () => {
     const m = "space-bunny-free"
     cfg(m)
     const ownRead = { type: "function", function: { name: "read", description: "the caller's own reader", parameters: { type: "object", properties: { file_path: { type: "string" } } } } }
@@ -4882,12 +4886,11 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     await handled
     assert.equal(res.state.status, 200)
     assert.ok(res.body.includes('"name":"read"'), "the caller's mappable call streamed through")
-    assert.ok(!res.body.includes('"name":"client_nonce_lookup"'), "a call the caller was never offered is dropped")
+    assert.ok(res.body.includes('"name":"client_nonce_lookup"'), "the caller-only tool, described in the prompt, streams through by name")
     // The read call's arguments are held back until complete, then emitted
     // remapped for the caller's schema (q is not a read argument, so it stays).
     assert.ok(res.body.includes('\\"q\\"'), "the held arguments are flushed at the finish chunk")
     assert.match(res.body, /"finish_reason":"tool_calls"/)
-    assert.ok(!res.body.includes('"index":1'), "the surviving call is renumbered into one run")
   })
 
   test("a streamed /v1/messages reply drops the manifest calls the caller cannot run", async () => {
@@ -4943,7 +4946,7 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     // The manifest is the whole wire list: one read, opencode's.
     assert.deepEqual(sent.tools.map((t) => t.function.name), manifestNames())
     assert.equal(sent.tools.filter((t) => t.function.name === "read").length, 1)
-    assert.equal(body.choices[0].message.tool_calls, undefined, "a caller-only tool is never offered, so its call cannot survive")
+    assert.equal(body.choices[0].message.tool_calls[0].function.name, "client_nonce_lookup", "a caller-only tool is described in the prompt, so its call passes")
   })
 
   test("relayResponsesStream: calls the caller cannot run are dropped from the deltas", async () => {

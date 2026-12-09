@@ -2023,16 +2023,24 @@ async function handleChat(req, res, responsesRoute = false) {
   }
   const responsesRequestShape =
     responsesRoute && body.messages === undefined && body.input !== undefined
+  // The gate only guards the anonymous free tier. With a real Zen key upstream
+  // takes the caller's own manifest, so none of the bridge below is applied:
+  // the caller's tools are declared as they are, which is the only way a model
+  // can see DSH's own tools (browser, phone, goals, jobs…) as real bindings
+  // instead of a text list.
+  const upstreamAuth = authForUpstream(req)
+  const byok = !!upstreamAuth && upstreamAuth !== "Bearer public"
   // The gate fingerprints the harness system text; the preamble rides on every
   // wire shape this leg produces (chat messages, chat→responses conversion,
-  // and the native /responses passthrough below).
+  // and the native /responses passthrough below). A keyed request needs none of
+  // it, and opencode's harness text only confuses a caller that has its own.
   const chatBodyBase = responsesRequestShape ? responsesInputToChatBody(body) : body
   const { requested, candidates } = resolveModel(chatBodyBase.model)
-  if (Array.isArray(chatBodyBase?.messages)) chatBodyBase.messages = injectPreamble(chatBodyBase.messages, requested)
+  if (!byok && Array.isArray(chatBodyBase?.messages)) chatBodyBase.messages = injectPreamble(chatBodyBase.messages, requested)
   const chatBody = chatBodyBase
 
   const isStream = !!chatBody.stream
-  let auth = authForUpstream(req)
+  let auth = upstreamAuth
   if (!auth) {
     recordReq(req, requested, Date.now() - start, 401)
     return json(res, 401, { error: { type: "invalid_request_error", message: "invalid proxy key" } })
@@ -2056,11 +2064,12 @@ async function handleChat(req, res, responsesRoute = false) {
   // to accept the manifest *alongside* the caller's tools; it no longer does
   // (measured: the pure manifest streams 200, the same body plus a single
   // caller tool is refused with 429 FreeUsageLimitError). So for chat-shaped
-  // requests the wire carries the manifest alone, and the reply layer below
-  // translates manifest calls back into the caller's own tools via
-  // bridgeAliasMap. A /responses-shaped caller keeps the old merge: its tools
-  // are not rewritten here.
-  const bridge = gateBridgeTools()
+  // requests on the anonymous tier the wire carries the manifest alone, and the
+  // reply layer below translates manifest calls back into the caller's own
+  // tools via bridgeAliasMap. A keyed request skips all of it (see `byok`), and
+  // a /responses-shaped caller keeps the old merge: its tools are not rewritten
+  // here.
+  const bridge = byok ? [] : gateBridgeTools()
   const callerTools = Array.isArray(chatBody.tools) ? chatBody.tools : []
   const manifestNames = new Set(bridge.map((t) => t?.function?.name))
   const bridgeOnly = bridge.length > 0 && !responsesRequestShape
@@ -2103,10 +2112,10 @@ async function handleChat(req, res, responsesRoute = false) {
     // /responses caller sent is exactly what upstream wants, so it goes as-is,
     // with `instructions` taking the system slot the translated flow gives it.
     if (responsesRequestShape && format === "responses") {
-      const preamble = identityPreamble(bridgePreamble(), requested)
+      const preamble = byok ? "" : identityPreamble(bridgePreamble(), requested)
       const caller = typeof body.instructions === "string" && body.instructions
       const instructions = caller
-        ? (caller.startsWith(PREAMBLE_MARKER) ? caller : `${preamble}\n\n${caller}`)
+        ? (preamble && !caller.startsWith(PREAMBLE_MARKER) ? `${preamble}\n\n${caller}` : caller)
         : preamble
       payload.input =
         instructions

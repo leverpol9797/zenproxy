@@ -4971,6 +4971,38 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     assert.equal(body.choices[0].message.tool_calls[0].function.name, "client_nonce_lookup", "a caller-only tool is described in the prompt, so its call passes")
   })
 
+  test("a keyed request carries the caller's tools natively, no manifest and no preamble", async () => {
+    // With a real Zen key the gate does not apply, so the bridge is skipped
+    // entirely: the model sees DSH's own tools as real declarations (the only
+    // way browser/phone tools can be bound as tool calls).
+    const m = "space-bunny-free"
+    cfg(m)
+    let sent = null
+    let sentAuth = null
+    try {
+      zp.saveConfig({ defaultZenKey: "oc_sk_test" })
+      globalThis.fetch = routeFetch([
+        [
+          "/chat/completions",
+          (u, opts) => {
+            sent = JSON.parse(opts.body)
+            sentAuth = opts.headers.authorization
+            return replyJson([nonceCall])
+          },
+        ],
+      ])
+      const res = mockRes()
+      await zp.handleChat(mockReq({ _body: JSON.stringify(auto(m)) }), res)
+      assert.equal(res.state.status, 200)
+      assert.equal(sentAuth, "Bearer oc_sk_test", "the key is the upstream credential")
+      assert.deepEqual(sent.tools.map((t) => t.function.name), ["client_nonce_lookup"], "the caller's own list rides whole")
+      assert.equal(sent.messages.filter((x) => x.role === "system").length, 0, "no opencode preamble")
+      assert.equal(JSON.parse(res.body).choices[0].message.tool_calls[0].function.name, "client_nonce_lookup")
+    } finally {
+      zp.saveConfig({ defaultZenKey: "" })
+    }
+  })
+
   test("relayResponsesStream: calls the caller cannot run are dropped from the deltas", async () => {
     const sse =
       `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", call_id: "cr", id: "fc_r", name: "read" } })}\n\n` +

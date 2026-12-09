@@ -403,13 +403,13 @@ function describeExtraTools(tools) {
     const f = t?.function ?? t
     if (typeof f?.name !== "string" || !f.name) continue
     const desc = String(f.description ?? "").replace(/\s+/g, " ").trim()
-    lines.push(`- ${f.name}${desc ? `: ${desc.slice(0, 300)}` : ""}`)
+    lines.push(`- ${f.name}${desc ? `: ${desc.slice(0, 200)}` : ""}`)
     if (f.parameters && typeof f.parameters === "object") lines.push(`  schema: ${schemaBrief(f.parameters)}`)
   }
   if (!lines.length) return ""
   return [
     "# Additional tools",
-    "Besides the tools declared in the API, these tools exist in this session. They are not in the API tool list, and they are NOT reached through the `execute` tool: call them directly, exactly like any other tool, by their exact name and arguments. Required arguments are marked *.",
+    "These tools are active in this session even though the API tool list does not declare them. They are real, callable tools: emit a normal tool call with the exact name below. Do not look for them in the filesystem or reach them through bash or `execute`. If the user asks for something one of them does (opening the built-in browser, a phone action, a goal, a job…), call that tool directly. Required arguments are marked *.",
     ...lines,
   ].join("\n")
 }

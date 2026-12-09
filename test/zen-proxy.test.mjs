@@ -1833,6 +1833,51 @@ describe("exhausted free verdict + BYOK escalation", () => {
     assert.equal(calls, 2)
   })
 
+  test("a spent allowance with no key rotates the minted identity and retries once", async () => {
+    zp.saveConfig({ retriesPerModel: 0, defaultZenKey: "", retryBackoffMs: 1, rotateOnFreeLimit: true })
+    const [m1] = zp.config.fallbackModels
+    const sessions = []
+    let calls = 0
+    globalThis.fetch = routeFetch([
+      [
+        "/chat/completions",
+        (_u, opts) => {
+          calls++
+          sessions.push(opts.headers["x-opencode-session"])
+          return calls === 1
+            ? jsonResponse({ error: { message: PITCH } }, 429)
+            : jsonResponse({ model: m1, choices: [{ message: { role: "assistant", content: "fresh identity" } }] })
+        },
+      ],
+    ])
+    const req = mockReq({ _body: JSON.stringify({ model: m1, messages: [] }) })
+    const res = mockRes()
+    await zp.handleChat(req, res)
+    assert.equal(res.state.status, 200)
+    assert.equal(calls, 2, "one retry, same attempt")
+    assert.ok(sessions[0] && sessions[1] && sessions[0] !== sessions[1], "the retry carries a freshly minted identity")
+  })
+
+  test("rotation can be turned off", async () => {
+    zp.saveConfig({ retriesPerModel: 0, defaultZenKey: "", retryBackoffMs: 1, rotateOnFreeLimit: false })
+    const [m1] = zp.config.fallbackModels
+    const auths = []
+    globalThis.fetch = routeFetch([
+      [
+        "/chat/completions",
+        (_u, opts) => {
+          auths.push(opts.headers.authorization)
+          return jsonResponse({ error: { message: PITCH } }, 429)
+        },
+      ],
+    ])
+    const req = mockReq({ _body: JSON.stringify({ model: m1, messages: [] }) })
+    const res = mockRes()
+    await zp.handleChat(req, res)
+    assert.equal(res.state.status, 429)
+    zp.saveConfig({ rotateOnFreeLimit: true })
+  })
+
   test("the shared-bucket cooldown never escalates — the chain just walks on", async () => {
     zp.saveConfig({ retriesPerModel: 0, defaultZenKey: "zen-byok-1", retryBackoffMs: 1 })
     const [m1, m2] = zp.config.fallbackModels

@@ -503,6 +503,11 @@ const DEFAULT_CONFIG = {
   autoUA: ENV.AUTO_UA !== "0",
   uaRefreshMs: envNum("UA_REFRESH_MS", 6 * 3600_000),
   injectSession: ENV.INJECT_SESSION !== "0",
+  // A 429 that says the anonymous identity's allowance is spent rotates the
+  // minted session+project pair and retries the same attempt once. The identity
+  // rotates on its own every 30 minutes anyway; this makes it immediate.
+  // ROTATE_ON_FREE_LIMIT=0 turns it off.
+  rotateOnFreeLimit: ENV.ROTATE_ON_FREE_LIMIT !== "0",
   // Which credentials the auto-sync health probe uses:
   //   "auto"      — use defaultZenKey when set, otherwise anonymous `public`
   //   "key"       — always use defaultZenKey (probe fails if none is set)
@@ -777,6 +782,13 @@ function identityFor(req, now = Date.now()) {
   }
   const minted = mintedIdentity(req, now)
   return { session: minted.value, injected: true, project: minted.project }
+}
+// Drop this caller bucket's identity so the next request mints a fresh pair.
+// Used when upstream says the identity's free allowance is spent: the pair is
+// what the allowance is tied to, and it rotates on a timer regardless.
+function remintIdentity(req) {
+  identityPool.delete(identityBucketKey(req))
+  return identityFor(req)
 }
 function parseRetryAfter(v) {
   if (v == null) return 0
@@ -1824,6 +1836,7 @@ async function handleMessages(req, res) {
   const fallbackAuth = config.proxyKey ? null : config.defaultZenKey ? `Bearer ${config.defaultZenKey}` : "Bearer public"
   let triedFallback = false
   let triedByok = false
+  let rotatedIdentity = false
 
   let lastErr = null
   let lastStatus = 502
@@ -1963,6 +1976,16 @@ async function handleMessages(req, res) {
         attempt--
         continue
       }
+      // Same spent-allowance verdict with no key to escalate to: the allowance
+      // belongs to the minted identity, so mint a new one and retry once.
+      if (upstreamRes.status === 429 && config.rotateOnFreeLimit && !rotatedIdentity && exhaustedFreeVerdict(upstreamRes.status, lastErr)) {
+        rotatedIdentity = true
+        const before = identityFor(req).session
+        remintIdentity(req)
+        log(`   free allowance spent on ${model} for ${before.slice(0, 12)}… — rotated identity, same attempt`)
+        attempt--
+        continue
+      }
       const retryAfterMs = Math.min(parseRetryAfter(upstreamRes.headers.get("retry-after")) * 1000, 3000)
       if (transientUpstream(upstreamRes.status, lastErr) && attempt < retries) {
         delayMs = Math.max(config.retryBackoffMs * (attempt + 1), retryAfterMs)
@@ -2055,6 +2078,7 @@ async function handleChat(req, res, responsesRoute = false) {
   const fallbackAuth = config.proxyKey ? null : config.defaultZenKey ? `Bearer ${config.defaultZenKey}` : "Bearer public"
   let triedFallback = false
   let triedByok = false
+  let rotatedIdentity = false
   let lastErr = null
   let lastStatus = 502
   let firstErr = null
@@ -2284,6 +2308,16 @@ async function handleChat(req, res, responsesRoute = false) {
         triedByok = true
         auth = `Bearer ${config.defaultZenKey}`
         log(`   exhausted free allowance on ${model} — same attempt once under BYOK (${maskKey(config.defaultZenKey)})`)
+        attempt--
+        continue
+      }
+      // Same spent-allowance verdict with no key to escalate to: the allowance
+      // belongs to the minted identity, so mint a new one and retry once.
+      if (upstreamRes.status === 429 && config.rotateOnFreeLimit && !rotatedIdentity && exhaustedFreeVerdict(upstreamRes.status, lastErr)) {
+        rotatedIdentity = true
+        const before = identityFor(req).session
+        remintIdentity(req)
+        log(`   free allowance spent on ${model} for ${before.slice(0, 12)}… — rotated identity, same attempt`)
         attempt--
         continue
       }
@@ -4605,6 +4639,7 @@ export {
   readBody,
   toBool,
   identityFor,
+  remintIdentity,
   sessionFor,
   SESSION_MAX_AGE_MS,
   MAX_BODY,

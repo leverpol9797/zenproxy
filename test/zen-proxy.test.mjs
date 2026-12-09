@@ -3051,6 +3051,39 @@ describe("opencode tool bridge", () => {
     assert.equal(zp.remapAgentTool("SomeOtherTool", "{}"), null)
   })
 
+  test("bridge arguments are remapped onto the caller's schema and required gaps filled", () => {
+    // The opencode shell has no `description`; DSH's bash requires one. The
+    // command text stands in for it, and the millisecond timeout keeps its unit.
+    const spec = {
+      caller: "bash",
+      argMap: { timeout: "timeoutMs", background: "run_in_background" },
+      schema: {
+        type: "object",
+        properties: { description: { type: "string" }, command: { type: "string" }, timeoutMs: { type: "number" }, run_in_background: { type: "boolean" } },
+        required: ["description", "command"],
+      },
+    }
+    const args = JSON.parse(zp.remapCallArgs(spec, JSON.stringify({ command: "ls -la", timeout: 5000, background: true })))
+    assert.deepEqual(args, { command: "ls -la", timeoutMs: 5000, run_in_background: true, description: "ls -la" })
+  })
+
+  test("bridge arguments for a read are renamed to file_path", () => {
+    const spec = { caller: "read", argMap: { path: "file_path" }, schema: { properties: { file_path: { type: "string" } }, required: ["file_path"] } }
+    assert.deepEqual(JSON.parse(zp.remapCallArgs(spec, JSON.stringify({ path: "/f", limit: 5 }))), { file_path: "/f", limit: 5 })
+  })
+
+  test("the preamble's model identity is rewritten to the requested model", () => {
+    // The captured preamble names opencode's own Big Pickle; a model asked
+    // "which model are you?" answers from it. The gate takes the section
+    // rewritten or removed (measured), so it names what actually serves.
+    const text = "You are an AI agent running in OpenCode\n# Your Model\n- Name: Big Pickle\n- Provider ID: opencode\n- Model ID: big-pickle\n# Code Mode\n"
+    const out = zp.identityPreamble(text, "flint-40b-free")
+    assert.match(out, /- Name: flint-40b-free/)
+    assert.match(out, /- Model ID: flint-40b-free/)
+    assert.match(out, /- Provider ID: opencode/, "the rest of the section is untouched")
+    assert.equal(zp.identityPreamble(text, null), text, "no model, no guess")
+  })
+
   test("a non-official tool call passes through unchanged", () => {
     const msg = zp.chatToAnthropic({ choices: [{ finish_reason: "tool_calls", message: { tool_calls: [{ id: "t1", function: { name: "TodoWrite", arguments: '{"x":1}' } }] } }] }, "m")
     assert.equal(msg.content[0].name, "TodoWrite")
@@ -3412,7 +3445,12 @@ describe("pinned tool calls on the OpenAI-shaped routes", () => {
     ...extra,
   })
 
-  test("a pinned caller gets the manifest ahead of its own tool", async () => {
+  test("a pinned caller is bridged to the manifest alone, its pin translated", async () => {
+    // The gate now refuses any manifest that is not opencode's own (measured:
+    // the pure manifest streams 200, the same body plus one caller tool is
+    // refused with 429 FreeUsageLimitError), so the wire carries the manifest
+    // alone and a pin on a manifest-backed caller tool is translated onto the
+    // manifest name.
     const m = "space-bunny-free"
     pinnedCfg(m)
     let sent = null
@@ -3426,18 +3464,18 @@ describe("pinned tool calls on the OpenAI-shaped routes", () => {
         },
       ],
     ])
-    const req = mockReq({ _body: JSON.stringify(pinned(m)) })
+    const req = mockReq({ _body: JSON.stringify(pinned(m, { tools: [readStub, setName], tool_choice: { type: "function", function: { name: "read" } } })) })
     const res = mockRes()
     await zp.handleChat(req, res)
-    assert.equal(res.state.status, 200, "the gate takes a pinned request that carries the manifest")
-    assert.deepEqual(sent.tools.map((t) => t.function.name), [...manifestNames(), "set_title"], "the manifest rides first, the caller's tool stays")
+    assert.equal(res.state.status, 200, "the gate takes a request that carries the manifest")
+    assert.deepEqual(sent.tools.map((t) => t.function.name), manifestNames(), "only the manifest rides")
     const captured = zp.loadAgentTools().find((t) => t.function.name === "read")
     assert.deepEqual(
       sent.tools.find((t) => t.function.name === "read"),
       captured,
       "the read on the list is opencode's captured schema, not a stub",
     )
-    assert.deepEqual(sent.tool_choice, { type: "function", function: { name: "set_title" } }, "the pin is forwarded untouched")
+    assert.deepEqual(sent.tool_choice, { type: "function", function: { name: "read" } }, "the pin names the manifest tool the caller's read maps to")
   })
 
   test("the manifest's read rides whole — never a stub", async () => {
@@ -3466,7 +3504,7 @@ describe("pinned tool calls on the OpenAI-shaped routes", () => {
     assert.deepEqual(sentRead, captured, "the sent read is opencode's schema verbatim")
   })
 
-  test("a caller that offers its own read gets no duplicate", async () => {
+  test("a caller that offers its own read gets the manifest's read, not a duplicate", async () => {
     const m = "space-bunny-free"
     pinnedCfg(m)
     let sent = null
@@ -3484,14 +3522,13 @@ describe("pinned tool calls on the OpenAI-shaped routes", () => {
     await zp.handleChat(req, res)
     assert.equal(res.state.status, 200)
     assert.equal(sent.tools.filter((t) => t.function.name === "read").length, 1, "exactly one read on the list")
-    // The caller's read and the manifest's share a name; the manifest's is the
-    // one that survives the dedupe (and the reply layer handles its calls).
+    // The manifest is the whole list; the caller's stub never reaches the wire.
     const captured = zp.loadAgentTools().find((t) => t.function.name === "read")
     assert.deepEqual(sent.tools.find((t) => t.function.name === "read"), captured, "the caller's stub loses to the manifest's real read")
-    assert.ok(sent.tools.some((t) => t.function.name === "set_title"), "the caller's own tool stays")
+    assert.ok(!sent.tools.some((t) => t.function.name === "set_title"), "the caller's own tool is bridged away, not forwarded")
   })
 
-  test("an unpinned tool caller gets the manifest riding along", async () => {
+  test("an unpinned tool caller gets the manifest alone", async () => {
     const m = "space-bunny-free"
     pinnedCfg(m)
     let sent = null
@@ -3507,15 +3544,15 @@ describe("pinned tool calls on the OpenAI-shaped routes", () => {
     const req = mockReq({ _body: JSON.stringify({ model: m, messages: [{ role: "user", content: "title this" }], tools: [setName] }) })
     const res = mockRes()
     await zp.handleChat(req, res)
-    // Measured against the live gateway 2026-10-21 (issue #20) — a bare caller
-    // list was refused, and the v2 gate now wants the whole manifest.
+    // Measured against the live gateway 2026-12-09: the v2 gate refuses
+    // opencode's manifest *plus* a caller tool, and takes the manifest alone.
     assert.equal(res.state.status, 200, "the manifest satisfies the gate")
-    assert.deepEqual(sent.tools.map((t) => t.function.name), [...manifestNames(), "set_title"])
+    assert.deepEqual(sent.tools.map((t) => t.function.name), manifestNames())
     const captured = zp.loadAgentTools().find((t) => t.function.name === "read")
     assert.deepEqual(sent.tools.find((t) => t.function.name === "read"), captured, "no stub rides — it is opencode's read")
   })
 
-  test("a string tool_choice is not a pin — the manifest rides instead", async () => {
+  test("a string tool_choice is not a pin and survives the bridge", async () => {
     const m = "space-bunny-free"
     pinnedCfg(m)
     let sent = null
@@ -3532,7 +3569,7 @@ describe("pinned tool calls on the OpenAI-shaped routes", () => {
     const res = mockRes()
     await zp.handleChat(req, res)
     assert.equal(res.state.status, 200, "the manifest satisfies the gate")
-    assert.deepEqual(sent.tools.map((t) => t.function.name), [...manifestNames(), "set_title"])
+    assert.deepEqual(sent.tools.map((t) => t.function.name), manifestNames())
     assert.equal(sent.tool_choice, "required")
   })
 
@@ -3557,7 +3594,7 @@ describe("pinned tool calls on the OpenAI-shaped routes", () => {
     assert.deepEqual(sent.tools.map((t) => t.function.name), ["set_title"])
   })
 
-  test("a responses-family model gets read too, pin translated", async () => {
+  test("a responses-family model gets the manifest too, pin translated", async () => {
     // This is the Responses *upstream* format, reached through the chat route
     // because the model lives on /responses. The chat-shaped body still talks
     // chat; a real Responses body on the /responses route leg now travels as
@@ -3576,12 +3613,12 @@ describe("pinned tool calls on the OpenAI-shaped routes", () => {
         },
       ],
     ])
-    const req = mockReq({ _body: JSON.stringify(pinned(m, { stream: false })) })
+    const req = mockReq({ _body: JSON.stringify(pinned(m, { stream: false, tools: [readStub], tool_choice: { type: "function", function: { name: "read" } } })) })
     const res = mockRes()
     await zp.handleChat(req, res)
     assert.equal(res.state.status, 200)
-    assert.deepEqual(sent.tools.map((t) => t.name), [...manifestNames(), "set_title"], "the manifest rides ahead of the caller's tool")
-    assert.deepEqual(sent.tool_choice, { type: "function", name: "set_title" }, "the pin survives the responses shape")
+    assert.deepEqual(sent.tools.map((t) => t.name), manifestNames(), "the manifest alone rides")
+    assert.deepEqual(sent.tool_choice, { type: "function", name: "read" }, "the pin survives the responses shape under the manifest name")
   })
 })
 
@@ -3993,8 +4030,12 @@ describe("pinned replies on the OpenAI-shaped routes", () => {
   })
 
   test("a pinned chat request that names a gated tool pins its alias", async () => {
+    // With the manifest bridge off there is nothing to translate: the caller's
+    // own list rides (the terminal name aliased) and the reply is renamed back.
+    // With it on, the caller's tools never reach the wire at all.
     const m = "space-bunny-free"
     pinCfg(m)
+    zp.saveConfig({ agentTools: false })
     let sent = null
     globalThis.fetch = routeFetch([
       [
@@ -4150,7 +4191,7 @@ describe("the /v1/responses route speaks Responses", () => {
     // The caller's items travel as items — the harness preamble lands in the
     // system slot the passthrough prepends, ahead of the caller's own.
     const preamble = fs.readFileSync(new URL("../agent-preamble.txt", import.meta.url), "utf8")
-    assert.deepEqual(sent.input[0], { type: "message", role: "system", content: preamble }, "the preamble rides as the system item")
+    assert.deepEqual(sent.input[0], { type: "message", role: "system", content: zp.identityPreamble(preamble, "gpt-5.5") }, "the preamble rides as the system item, naming the model that serves")
     assert.deepEqual(sent.input[1], input[0], "the caller's items follow untranslated")
     const data = JSON.parse(res.body)
     assert.equal(data.object, "response")
@@ -4753,10 +4794,11 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     { index: 1, name: "client_nonce_lookup", args: ["{}"] },
   ]
 
-  test("a collected reply keeps the caller's call and loses the unrunnable manifest calls", async () => {
+  test("a collected reply keeps the caller's mappable call and loses the rest", async () => {
     const m = "space-bunny-free"
     cfg(m)
     let sent = null
+    const ownRead = { type: "function", function: { name: "read", description: "the caller's own reader", parameters: { type: "object", properties: { file_path: { type: "string" } } } } }
     globalThis.fetch = routeFetch([
       [
         "/chat/completions",
@@ -4767,12 +4809,12 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
       ],
     ])
     const res = mockRes()
-    await zp.handleChat(mockReq({ _body: JSON.stringify(auto(m)) }), res)
+    await zp.handleChat(mockReq({ _body: JSON.stringify(auto(m, { tools: [ownRead, NONCE] })) }), res)
     const body = JSON.parse(res.body)
     assert.equal(res.state.status, 200)
-    assert.deepEqual(body.choices[0].message.tool_calls.map((t) => t.function.name), ["client_nonce_lookup"], "unrunnable manifest call dropped, caller's call kept")
+    assert.deepEqual(body.choices[0].message.tool_calls.map((t) => t.function.name), ["read"], "the manifest call maps back to the caller's read; the caller-only tool was never offered")
     assert.equal(body.choices[0].finish_reason, "tool_calls", "a call survived, the claim stands")
-    assert.deepEqual(sent.tools.map((t) => t.function.name), [...manifestNames(), "client_nonce_lookup"], "the wire carried the manifest for the gate's sake")
+    assert.deepEqual(sent.tools.map((t) => t.function.name), manifestNames(), "the wire carried the manifest alone")
   })
 
   test("a collected reply that got only an unrunnable call ends stop with no tool_calls", async () => {
@@ -4829,18 +4871,21 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     )
   })
 
-  test("a streamed reply keeps the caller's call renumbered and loses the stub", async () => {
+  test("a streamed reply keeps the caller's mappable call and loses the rest", async () => {
     const m = "space-bunny-free"
     cfg(m)
+    const ownRead = { type: "function", function: { name: "read", description: "the caller's own reader", parameters: { type: "object", properties: { file_path: { type: "string" } } } } }
     globalThis.fetch = routeFetch([["/chat/completions", () => toolSse(mixedArgs())]])
     const res = mockRes()
-    const handled = zp.handleChat(mockReq({ _body: JSON.stringify(auto(m, { stream: true })) }), res)
+    const handled = zp.handleChat(mockReq({ _body: JSON.stringify(auto(m, { stream: true, tools: [ownRead, NONCE] })) }), res)
     await res.done
     await handled
     assert.equal(res.state.status, 200)
-    assert.ok(res.body.includes('"name":"client_nonce_lookup"'), "the caller's call streamed through")
-    assert.ok(!res.body.includes('"name":"read"'), `an unrunnable manifest call is dropped: ${res.body}`)
-    assert.ok(!res.body.includes('"q"'), "its argument chunks are dropped too")
+    assert.ok(res.body.includes('"name":"read"'), "the caller's mappable call streamed through")
+    assert.ok(!res.body.includes('"name":"client_nonce_lookup"'), "a call the caller was never offered is dropped")
+    // The read call's arguments are held back until complete, then emitted
+    // remapped for the caller's schema (q is not a read argument, so it stays).
+    assert.ok(res.body.includes('\\"q\\"'), "the held arguments are flushed at the finish chunk")
     assert.match(res.body, /"finish_reason":"tool_calls"/)
     assert.ok(!res.body.includes('"index":1'), "the surviving call is renumbered into one run")
   })
@@ -4876,7 +4921,7 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     assert.deepEqual(sent.tools.map((t) => t.function.name), [...manifestNames(), "set_title"], "the manifest rode along on the translated request")
   })
 
-  test("a caller that already declares read gets deduped, not duplicated", async () => {
+  test("a caller's own read is bridged, so its call still comes back", async () => {
     const m = "space-bunny-free"
     cfg(m)
     let sent = null
@@ -4895,11 +4940,10 @@ describe("manifest calls the caller cannot run are dropped from replies (issue #
     await zp.handleChat(req, res)
     const body = JSON.parse(res.body)
     assert.equal(res.state.status, 200)
-    // The caller's `read` and the manifest's `read` share a name; exactly one
-    // rides — the manifest's — and the caller's call still streams through.
-    assert.deepEqual(sent.tools.map((t) => t.function.name), manifestNames().concat(["client_nonce_lookup"]).filter((n, i, a) => a.indexOf(n) === i))
+    // The manifest is the whole wire list: one read, opencode's.
+    assert.deepEqual(sent.tools.map((t) => t.function.name), manifestNames())
     assert.equal(sent.tools.filter((t) => t.function.name === "read").length, 1)
-    assert.equal(body.choices[0].message.tool_calls[0].function.name, "client_nonce_lookup")
+    assert.equal(body.choices[0].message.tool_calls, undefined, "a caller-only tool is never offered, so its call cannot survive")
   })
 
   test("relayResponsesStream: calls the caller cannot run are dropped from the deltas", async () => {

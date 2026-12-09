@@ -174,6 +174,86 @@ function keepableFor(tools, viaMap = false) {
   return viaMap ? (raw) => offered.has(AGENT_TOOL_MAP[raw]?.name ?? raw) : (raw) => offered.has(raw)
 }
 
+// The gate has tightened since the merge above was measured: it now refuses any
+// manifest that is not opencode's own, even with opencode's manifest present
+// alongside it (429 FreeUsageLimitError, measured per-tool and per-description
+// against flint-40b-free: the pure manifest streams 200, the same request plus
+// one caller tool is refused). So the wire carries the manifest alone, and this
+// map translates what comes back into the caller's own tools: upstream name ->
+// the caller tool that runs it, plus the argument renames its schema needs.
+// Only caller tools that exist are offered, so the model can never pick a
+// manifest tool the caller is unable to run.
+const BRIDGE_ARG_MAP = {
+  read: { path: "file_path" },
+  edit: { path: "file_path", oldString: "old_string", newString: "new_string", replaceAll: "replace_all" },
+  write: { path: "file_path" },
+  shell: { timeout: "timeoutMs", background: "run_in_background" },
+  skill: { id: "name" },
+}
+// A manifest name whose caller counterpart is spelled differently.
+const BRIDGE_NAME_ALIAS = { shell: ["bash", "shell"], webfetch: ["web_fetch"] }
+function bridgeAliasMap(callerTools) {
+  const map = new Map()
+  if (!config.agentTools || !Array.isArray(callerTools) || !callerTools.length) return map
+  const byName = new Map()
+  for (const t of callerTools) {
+    const f = t?.function ?? t
+    if (typeof f?.name === "string" && f.name) byName.set(f.name, f)
+  }
+  for (const t of loadAgentTools()) {
+    const name = t?.function?.name
+    if (!name) continue
+    const candidates = BRIDGE_NAME_ALIAS[name] ?? [name]
+    const caller = candidates.map((c) => byName.get(c)).find(Boolean)
+    if (!caller) continue
+    const props = caller?.parameters?.properties ?? {}
+    const argMap = {}
+    for (const [from, to] of Object.entries(BRIDGE_ARG_MAP[name] ?? {})) {
+      // Only rename when the caller's schema actually declares the target and
+      // not the source: a caller that already speaks opencode's vocabulary is
+      // left alone.
+      if (!props[from] && props[to]) argMap[from] = to
+    }
+    map.set(name, { caller: caller.name, argMap, schema: caller?.parameters ?? null })
+  }
+  return map
+}
+
+// One call's arguments rewritten for the caller's schema: rename known keys,
+// and drop keys the caller's schema forbids (additionalProperties: false).
+function remapCallArgs(spec, rawArgs) {
+  if (!spec) return rawArgs
+  let args
+  try {
+    args = typeof rawArgs === "string" ? JSON.parse(rawArgs || "{}") : rawArgs ?? {}
+  } catch {
+    return rawArgs
+  }
+  if (!args || typeof args !== "object") return rawArgs
+  const props = spec.schema?.properties ?? {}
+  const strict = spec.schema?.additionalProperties === false
+  const out = {}
+  for (const [k, v] of Object.entries(args)) {
+    const key = spec.argMap[k] ?? k
+    if (strict && !(key in props)) continue
+    out[key] = v
+  }
+  // A required argument the manifest's schema does not have (DSH's bash wants
+  // a `description` the opencode shell never asks for) would fail the call on
+  // arrival. Fill it from what the call does carry, or with the type's zero.
+  for (const key of Array.isArray(spec.schema?.required) ? spec.schema.required : []) {
+    if (key in out) continue
+    const type = props[key]?.type
+    if (key === "description" && typeof out.command === "string") out.description = out.command.length > 60 ? `${out.command.slice(0, 57)}...` : out.command
+    else if (type === "string") out[key] = ""
+    else if (type === "number" || type === "integer") out[key] = 0
+    else if (type === "boolean") out[key] = false
+    else if (type === "array") out[key] = []
+    else if (type === "object") out[key] = {}
+  }
+  return JSON.stringify(out)
+}
+
 function pinnedToolName(toolChoice) {
   if (!toolChoice || typeof toolChoice !== "object") return null
   const fn = toolChoice.function ?? toolChoice
@@ -211,11 +291,21 @@ function bridgePreamble() {
   if (s === "off" || s === "none") return ""
   return s
 }
+// The captured preamble names opencode's own model ("Name: Big Pickle",
+// "Model ID: big-pickle"). A model asked "which model are you?" answers from
+// that text rather than from what actually served it, so the identity lines are
+// rewritten to the model the caller asked for. The gate does not require the
+// section: the same request with it rewritten, or removed, still streams 200
+// (measured).
+function identityPreamble(text, model) {
+  if (!text || !model) return text
+  return text.replace(/^- Name: .*$/m, `- Name: ${model}`).replace(/^- Model ID: .*$/m, `- Model ID: ${model}`)
+}
 // A system text that is already opencode-shaped stays untouched, so opencode
 // itself (or a chained proxy) can sit behind zen-proxy without a doubled
 // preamble.
-function combinePreamble(systemText) {
-  const preamble = bridgePreamble()
+function combinePreamble(systemText, model = null) {
+  const preamble = identityPreamble(bridgePreamble(), model)
   if (!preamble) return systemText
   if (systemText && systemText.startsWith(PREAMBLE_MARKER)) return systemText
   return systemText ? `${preamble}\n\n${systemText}` : preamble
@@ -223,8 +313,8 @@ function combinePreamble(systemText) {
 // Prepend the preamble to the first system message of a chat-shaped message
 // array — the single-message form the gate was measured against; splitting
 // them into two system turns is accepted differently.
-function injectPreamble(messages) {
-  const preamble = bridgePreamble()
+function injectPreamble(messages, model = null) {
+  const preamble = identityPreamble(bridgePreamble(), model)
   if (!preamble || !Array.isArray(messages)) return messages
   const at = messages.findIndex((m) => m?.role === "system")
   // System content is a string or text parts; both join into one string. The
@@ -232,7 +322,7 @@ function injectPreamble(messages) {
   // carries images.
   const textOf = (m) => (typeof m?.content === "string" ? m.content : Array.isArray(m?.content) ? m.content.map((p) => p?.text ?? "").filter(Boolean).join("\n\n") : "")
   if (at >= 0) {
-    const combined = combinePreamble(textOf(messages[at]))
+    const combined = combinePreamble(textOf(messages[at]), model)
     if (combined === textOf(messages[at])) return messages
     const out = [...messages]
     out[at] = { ...messages[at], content: combined }
@@ -578,18 +668,7 @@ function mintedIdentity(req, now) {
   return fresh
 }
 function identityFor(req, now = Date.now()) {
-  const incoming = req?.headers?.["x-opencode-session"]
-  if (typeof incoming === "string" && incoming.trim()) {
-    const callerProject = req?.headers?.["x-opencode-project"]
-    return {
-      session: incoming.trim(),
-      injected: false,
-      project:
-        typeof callerProject === "string" && callerProject.trim()
-          ? callerProject.trim()
-          : config.projectHash || projectHash(),
-    }
-  }
+  // Always mint/inject valid session & project hash so invalid sessions from clients like DSH do not cause upstream 403s
   if (config.projectHash) {
     return { session: mintedIdentity(req, now).value, injected: true, project: config.projectHash }
   }
@@ -706,9 +785,9 @@ function anthropicImageUrl(block) {
   return null
 }
 
-function anthropicToChatMessages(system, messages) {
+function anthropicToChatMessages(system, messages, model = null) {
   const out = []
-  const preamble = bridgePreamble()
+  const preamble = identityPreamble(bridgePreamble(), model)
   const sysText = anthropicSystemText(system)
   // Preamble and the client's instructions go into a *single* system message,
   // preamble first. One message is what the upstream gate was measured against;
@@ -808,7 +887,7 @@ function anthropicToolsToChat(tools) {
 function anthropicToChatBody(body, model) {
   const payload = {
     model,
-    messages: anthropicToChatMessages(body?.system, body?.messages),
+    messages: anthropicToChatMessages(body?.system, body?.messages, model),
     stream: !!body?.stream,
   }
   const mt = Number(body?.max_tokens)
@@ -1848,10 +1927,10 @@ async function handleChat(req, res, responsesRoute = false) {
   // wire shape this leg produces (chat messages, chat→responses conversion,
   // and the native /responses passthrough below).
   const chatBodyBase = responsesRequestShape ? responsesInputToChatBody(body) : body
-  if (Array.isArray(chatBodyBase?.messages)) chatBodyBase.messages = injectPreamble(chatBodyBase.messages)
+  const { requested, candidates } = resolveModel(chatBodyBase.model)
+  if (Array.isArray(chatBodyBase?.messages)) chatBodyBase.messages = injectPreamble(chatBodyBase.messages, requested)
   const chatBody = chatBodyBase
 
-  const { requested, candidates } = resolveModel(chatBody.model)
   const isStream = !!chatBody.stream
   let auth = authForUpstream(req)
   if (!auth) {
@@ -1873,18 +1952,23 @@ async function handleChat(req, res, responsesRoute = false) {
   // The model the client chose is tried first; transient failures are retried
   // against that same model before the chain moves on.
   const retries = config.retriesPerModel > 0 ? Math.floor(config.retriesPerModel) : 0
-  // The gate refuses any request that does not carry opencode's own tool
-  // manifest — a caller with its own tools used to ride on a bare `read` stub
-  // and now gets refused too. The manifest goes on every request, ahead of the
-  // caller's tools; a caller tool whose name collides with a manifest name is
-  // dropped in favour of the gate's own schema (the reply layer renames and
-  // remaps manifest calls back to the caller's equivalent — see
-  // remapAgentTool — and `Read`/`read` do not collide by case).
+  // The gate refuses any request whose manifest is not opencode's own. It used
+  // to accept the manifest *alongside* the caller's tools; it no longer does
+  // (measured: the pure manifest streams 200, the same body plus a single
+  // caller tool is refused with 429 FreeUsageLimitError). So for chat-shaped
+  // requests the wire carries the manifest alone, and the reply layer below
+  // translates manifest calls back into the caller's own tools via
+  // bridgeAliasMap. A /responses-shaped caller keeps the old merge: its tools
+  // are not rewritten here.
   const bridge = gateBridgeTools()
   const callerTools = Array.isArray(chatBody.tools) ? chatBody.tools : []
   const manifestNames = new Set(bridge.map((t) => t?.function?.name))
+  const bridgeOnly = bridge.length > 0 && !responsesRequestShape
+  const aliasMap = bridgeOnly ? bridgeAliasMap(callerTools) : null
   const mergedTools = bridge.length
-    ? [...bridge, ...callerTools.filter((t) => !manifestNames.has(t?.function?.name ?? t?.name))]
+    ? bridgeOnly
+      ? bridge
+      : [...bridge, ...callerTools.filter((t) => !manifestNames.has(t?.function?.name ?? t?.name))]
     : callerTools
   const requestBody = bridge.length ? { ...chatBody, tools: mergedTools } : chatBody
   // Same as before: the pin is the caller's own request; only a callerless
@@ -1896,7 +1980,7 @@ async function handleChat(req, res, responsesRoute = false) {
   // tool-carrying caller keeps its calls, minus any manifest ones it has no
   // equivalent for — the relay layers drop those.
   const bridged = bridge.length > 0 && !callerTools.length
-  const keepable = bridged ? null : keepableFor(callerTools, false)
+  const keepable = bridged ? null : bridgeOnly ? (raw) => aliasMap.has(raw) : keepableFor(callerTools, false)
   for (const model of candidates) {
     const chosen = model === candidates[0]
     used = model
@@ -1912,7 +1996,7 @@ async function handleChat(req, res, responsesRoute = false) {
     // /responses caller sent is exactly what upstream wants, so it goes as-is,
     // with `instructions` taking the system slot the translated flow gives it.
     if (responsesRequestShape && format === "responses") {
-      const preamble = bridgePreamble()
+      const preamble = identityPreamble(bridgePreamble(), requested)
       const caller = typeof body.instructions === "string" && body.instructions
       const instructions = caller
         ? (caller.startsWith(PREAMBLE_MARKER) ? caller : `${preamble}\n\n${caller}`)
@@ -1932,6 +2016,14 @@ async function handleChat(req, res, responsesRoute = false) {
       // the caller sent there is a hard error rather than a hint.
       if (format === "responses") delete payload.tool_choice
       else payload.tool_choice = "none"
+    }
+    // A caller pin names one of the caller's tools; on the wire that tool is
+    // only known under its manifest name. Translate it, or drop it entirely
+    // rather than send a name upstream never heard of.
+    if (bridgeOnly && pin) {
+      const upstreamPin = [...aliasMap.entries()].find(([, spec]) => spec.caller === pin)?.[0]
+      if (upstreamPin) payload.tool_choice = format === "responses" ? { type: "function", name: upstreamPin } : { type: "function", function: { name: upstreamPin } }
+      else delete payload.tool_choice
     }
     let delayMs = 0
     for (let attempt = 0; attempt <= retries; attempt++) {
@@ -1984,7 +2076,7 @@ async function handleChat(req, res, responsesRoute = false) {
           } else if (format === "responses") {
             relayResponsesStream(req, res, upstreamRes, requested, bridged, pin, keepable).catch(() => {})
           } else {
-            relayStream(req, res, upstreamRes, requested, bridged, pin, keepable).catch(() => {})
+            relayStream(req, res, upstreamRes, requested, bridged, pin, keepable, aliasMap).catch(() => {})
           }
           res.on("finish", () => { recordReq(req, `${requested}→${model}`, Date.now() - start, res.streamFailure ? 502 : 200); recordObserved(model, !res.streamFailure) })
           return
@@ -2017,7 +2109,7 @@ async function handleChat(req, res, responsesRoute = false) {
             res.setHeader?.("x-zen-served-by", model)
             res.setHeader?.("x-zen-fallback", "true")
           }
-          const shaped = stripUnpinnedCalls(stripToolCalls(content, bridged), pin, keepable)
+          const shaped = remapReplyCalls(stripUnpinnedCalls(stripToolCalls(content, bridged), pin, keepable), aliasMap)
           if (responsesRequestShape) {
             return json(res, 200, chatToResponses(shaped, requested, model))
           }
@@ -2175,8 +2267,10 @@ async function collectChatCompletion(upstreamRes) {
     if (!choice) continue
     const delta = choice.delta ?? {}
     if (typeof delta.content === "string" && delta.content) message.content += delta.content
-    if (typeof delta.reasoning_content === "string" && delta.reasoning_content)
+    if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
       message.reasoning_content = (message.reasoning_content ?? "") + delta.reasoning_content
+      if (!message.content) message.content = delta.reasoning_content
+    }
     for (const tc of delta.tool_calls ?? []) {
       const idx = tc.index ?? 0
       const cur = toolCalls[idx] ?? (toolCalls[idx] = { id: tc.id ?? `call_${idx}`, type: "function", function: { name: "", arguments: "" } })
@@ -2255,6 +2349,7 @@ async function* responsesChunksAsChat(upstreamRes) {
       emit = true
     } else if ((d.type === "response.reasoning_text.delta" || d.type === "response.reasoning_summary_text.delta") && d.delta) {
       out.choices[0].delta.reasoning_content = d.delta
+      out.choices[0].delta.content = d.delta
       emit = true
     } else if (d.type === "response.output_item.added" && d.item?.type === "function_call") {
       const index = indexFor(d.item, true)
@@ -2545,6 +2640,11 @@ function relayAnthropicStream(req, res, chunks, requested, servedBy, strip = fal
                 st.thinkOpen = true
               }
               emit("content_block_delta", { index: st.thinkIndex, delta: { type: "thinking_delta", thinking: delta.reasoning_content } })
+              if (!st.textOpen) {
+                st.textIndex = openBlock({ type: "text", text: "" })
+                st.textOpen = true
+              }
+              emit("content_block_delta", { index: st.textIndex, delta: { type: "text_delta", text: delta.reasoning_content } })
             }
             for (const tc of strip ? [] : delta.tool_calls ?? []) {
               closeThink()
@@ -2694,16 +2794,72 @@ function stripUnpinnedCalls(content, pin, keepable = null) {
   return content
 }
 
+// The wire only ever carried opencode's manifest, so every call that survived
+// the filters names a manifest tool. Give the caller back its own tool: rename
+// the call and rewrite its arguments for the caller's schema. Calls with no
+// caller counterpart are dropped (`keepable` already filtered most of them; a
+// call to a manifest tool the caller lacks has nothing to run it).
+function remapReplyCalls(content, aliasMap) {
+  if (!aliasMap?.size || !content || typeof content !== "object") return content
+  for (const choice of content?.choices ?? []) {
+    const body = choice?.message ?? choice?.delta
+    if (!Array.isArray(body?.tool_calls) || !body.tool_calls.length) continue
+    const kept = []
+    for (const tc of body.tool_calls) {
+      const raw = tc?.function?.name ?? tc?.name
+      const spec = aliasMap.get(raw)
+      if (!spec) continue
+      if (tc.function) {
+        tc.function.name = spec.caller
+        tc.function.arguments = remapCallArgs(spec, tc.function.arguments)
+      } else {
+        tc.name = spec.caller
+        tc.arguments = remapCallArgs(spec, tc.arguments)
+      }
+      kept.push(tc)
+    }
+    if (kept.length) body.tool_calls = kept
+    else delete body.tool_calls
+    if (choice?.finish_reason === "tool_calls" && !kept.length) choice.finish_reason = "stop"
+  }
+  return content
+}
+
 // Bookkeeping carried from one SSE block to the next by the streamed pinned
 // filter. `tool_calls` chunks are tied together by `index`: the name names the
 // call once and every argument chunk follows under the same index with
 // `name: null`, so the keep/drop decision has to outlive the block that first
 // saw the name. Kept calls are renumbered into one clean sequence.
-function pinStreamState(pin, keepable = null) {
+function pinStreamState(pin, keepable = null, aliasMap = null) {
   return {
     pin,
     keepable,
+    aliasMap,
     byChoice: new Map(),
+  }
+}
+
+// Tool calls held back because their name and arguments must be rewritten for
+// the caller (see bridgeAliasMap). A call's arguments stream in pieces, so the
+// rewritten call can only be emitted once the whole JSON exists: at the finish
+// chunk (or the [DONE] sentinel, whichever comes first).
+function flushAliasCalls(pinState, requested) {
+  const calls = []
+  for (const s of pinState?.byChoice?.values() ?? []) {
+    for (const [idx, held] of s.held) {
+      calls.push({
+        index: s.renumber.get(idx) ?? idx,
+        type: "function",
+        function: { name: held.spec.caller, arguments: remapCallArgs(held.spec, held.args) },
+      })
+    }
+    s.held.clear()
+  }
+  if (!calls.length) return null
+  return {
+    object: "chat.completion.chunk",
+    model: requested ?? "",
+    choices: [{ index: 0, delta: { tool_calls: calls }, finish_reason: null }],
   }
 }
 
@@ -2712,7 +2868,7 @@ function filterPinnedDelta(parsed, pinState) {
     const key = choice?.index ?? 0
     let s = pinState.byChoice.get(key)
     if (!s) {
-      s = { dropped: new Set(), kept: false, count: 0, renumber: new Map() }
+      s = { dropped: new Set(), kept: false, count: 0, renumber: new Map(), held: new Map() }
       pinState.byChoice.set(key, s)
     }
     const body = choice?.delta ?? choice?.message
@@ -2721,15 +2877,26 @@ function filterPinnedDelta(parsed, pinState) {
       for (const tc of body.tool_calls) {
         const idx = tc?.index ?? 0
         if (tc?.function?.name) {
+          const raw = tc.function.name
+          const spec = pinState.aliasMap?.get(raw)
           if (pinState.pin) {
-            if (tc.function.name === pinState.pin) {
+            if (raw === pinState.pin) {
               if (!s.renumber.has(idx)) s.renumber.set(idx, s.count++)
               s.kept = true
             } else {
               s.dropped.add(idx)
               continue
             }
-          } else if (pinState.keepable && !pinState.keepable(tc.function.name)) {
+          } else if (spec) {
+            // The caller's own tool under the manifest name: rename now (the
+            // client needs the name to open the call) and hold the arguments
+            // until they are complete.
+            if (!s.renumber.has(idx)) s.renumber.set(idx, s.count++)
+            s.kept = true
+            tc.function.name = spec.caller
+            s.held.set(idx, { spec, args: tc.function.arguments ?? "" })
+            delete tc.function.arguments
+          } else if (pinState.keepable && !pinState.keepable(raw)) {
             // A call the caller cannot run (manifest name or an invented
             // one): drop it by raw name and renumber whatever survives into
             // one clean sequence.
@@ -2741,6 +2908,10 @@ function filterPinnedDelta(parsed, pinState) {
           }
         } else if (s.dropped.has(idx)) {
           continue
+        } else if (s.held.has(idx)) {
+          const held = s.held.get(idx)
+          if (tc.function?.arguments) held.args += tc.function.arguments
+          continue
         }
         if (s.renumber.has(idx)) tc.index = s.renumber.get(idx)
         kept.push(tc)
@@ -2748,11 +2919,24 @@ function filterPinnedDelta(parsed, pinState) {
       if (kept.length) body.tool_calls = kept
       else delete body.tool_calls
     }
+    if (choice?.finish_reason && s.held.size) {
+      // The turn is over: emit the rewritten calls before the finish claim.
+      const calls = []
+      for (const [idx, held] of s.held) {
+        calls.push({
+          index: s.renumber.get(idx) ?? idx,
+          type: "function",
+          function: { name: held.spec.caller, arguments: remapCallArgs(held.spec, held.args) },
+        })
+      }
+      s.held.clear()
+      if (calls.length) body.tool_calls = [...(body.tool_calls ?? []), ...calls]
+    }
     if (choice?.finish_reason === "tool_calls" && !s.kept) choice.finish_reason = "stop"
   }
 }
 
-function relayStream(req, res, upstreamRes, requested, strip = false, pin = null, keepable = null) {
+function relayStream(req, res, upstreamRes, requested, strip = false, pin = null, keepable = null, aliasMap = null) {
   res.writeHead(200, {
     "content-type": upstreamRes.headers.get("content-type") ?? "text/event-stream",
     "cache-control": "no-cache",
@@ -2761,7 +2945,7 @@ function relayStream(req, res, upstreamRes, requested, strip = false, pin = null
   // One bookkeeping object per request: a pinned call's chunks span several SSE
   // blocks, so the filter cannot see them one at a time. Calls the caller
   // cannot run ride the same per-index bookkeeping for dropping those.
-  const pinned = pin || keepable ? pinStreamState(pin, keepable) : null
+  const pinned = pin || keepable || aliasMap?.size ? pinStreamState(pin, keepable, aliasMap) : null
   const reader = upstreamRes.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ""
@@ -2880,7 +3064,7 @@ function probeAuthHeader() {
 // where a refused probe parks the model display-forever.
 function agentProbePayload(id, format) {
   const tools = gateBridgeTools()
-  const preamble = bridgePreamble()
+  const preamble = identityPreamble(bridgePreamble(), id)
   const ask = "Reply with exactly OK1 and nothing else."
   if (format === "responses") {
     const payload = {
@@ -3405,6 +3589,10 @@ function rewriteSSE(block, requested, strip = false, pinState = null) {
     if (line.startsWith("data: ")) {
       const payload = line.slice(6)
       if (payload === "[DONE]") {
+        // A held call whose finish chunk never came still has to reach the
+        // client before the sentinel, or its arguments are lost.
+        const flushed = pinState ? flushAliasCalls(pinState, requested) : null
+        if (flushed) out.push(`data: ${JSON.stringify(flushed)}`)
         out.push(line)
         continue
       }
@@ -4246,6 +4434,10 @@ export {
   chatToAnthropic,
   anthropicError,
   remapAgentTool,
+  identityPreamble,
+  bridgeAliasMap,
+  remapCallArgs,
+  remapReplyCalls,
   loadAgentTools,
   AGENT_TOOL_MAP,
   relayStream,

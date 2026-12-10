@@ -578,6 +578,9 @@ const DEFAULT_CONFIG = {
   rateLimitWindowMs: envNum("RATE_LIMIT_WINDOW_MS", 60_000),
   proxyKey: ENV.PROXY_KEY ?? "",
   defaultZenKey: ENV.ZEN_KEY ?? "",
+  // More Zen keys, tried in order when one's allowance is spent. The legacy
+  // single `defaultZenKey` is tried after these (see zenKeys()).
+  zenKeys: envJson("ZEN_KEYS", []),
   trustForwarded: ENV.TRUST_FORWARDED === "1",
   timeoutMs: envNum("TIMEOUT_MS", 120000),
   // The shipped values must match what the docs promise: a 30s model cache and
@@ -723,6 +726,7 @@ function sanitize(cfg) {
   const out = { ...cfg }
   if (out.proxyKey) out.proxyKey = "••••••••"
   if (out.defaultZenKey) out.defaultZenKey = maskKey(out.defaultZenKey)
+  if (Array.isArray(out.zenKeys)) out.zenKeys = out.zenKeys.map((k) => (k ? maskKey(k) : k))
   return out
 }
 
@@ -1707,18 +1711,40 @@ function zenKeyOverride(req) {
   return typeof zen === "string" && zen.trim() && zen.trim() !== "public" ? `Bearer ${zen.trim()}` : null
 }
 
+// Every configured Zen key, in order: the list first, then the legacy single
+// key. Empty entries and duplicates are dropped, so migrating a key into the
+// list never counts it twice.
+function zenKeys() {
+  const list = Array.isArray(config.zenKeys) ? config.zenKeys : []
+  return [...list, config.defaultZenKey]
+    .filter((k) => typeof k === "string" && k.trim())
+    .map((k) => k.trim())
+    .filter((k, i, a) => a.indexOf(k) === i)
+}
+
+// The next Zen key this request has not tried yet, if any: a spent allowance
+// moves to the next key instead of giving up.
+function nextZenAuth(auth, tried) {
+  for (const k of zenKeys()) {
+    if (tried.has(k) || auth === `Bearer ${k}`) continue
+    tried.add(k)
+    return `Bearer ${k}`
+  }
+  return null
+}
+
 function authForUpstream(req) {
   const incoming = bearer(req)
   const key = apiKeyHeader(req)
   const override = zenKeyOverride(req)
   if (config.proxyKey) {
     if (!safeEqual(incoming, config.proxyKey) && !safeEqual(key, config.proxyKey)) return null
-    return override ?? (config.defaultZenKey ? `Bearer ${config.defaultZenKey}` : "Bearer public")
+    return override ?? (zenKeys().length ? `Bearer ${zenKeys()[0]}` : "Bearer public")
   }
   if (override) return override
   if (incoming && !safeEqual(incoming, "public")) return `Bearer ${incoming}`
   if (key && !safeEqual(key, "public")) return `Bearer ${key}`
-  if (config.defaultZenKey) return `Bearer ${config.defaultZenKey}`
+  if (zenKeys().length) return `Bearer ${zenKeys()[0]}`
   return "Bearer public"
 }
 
@@ -1871,9 +1897,9 @@ async function handleMessages(req, res) {
   // ANTHROPIC_AUTH_TOKEN holds, which for a local proxy is usually a placeholder).
   // If upstream rejects it, fall back to the configured key or the anonymous tier
   // rather than failing the request outright.
-  const fallbackAuth = config.proxyKey ? null : config.defaultZenKey ? `Bearer ${config.defaultZenKey}` : "Bearer public"
+  const fallbackAuth = config.proxyKey ? null : zenKeys().length ? `Bearer ${zenKeys()[0]}` : "Bearer public"
   let triedFallback = false
-  let triedByok = false
+  let triedZenKeys = new Set()
   let rotatedIdentity = false
 
   let lastErr = null
@@ -1998,21 +2024,17 @@ async function handleMessages(req, res) {
       }
       lastStatus = upstreamRes.status
       // The one 429 that is the caller's own spent allowance: retry the same
-      // attempt under the configured key before the chain moves on. Same
-      // attempt budget (attempt-- mirrors the 401 fallback above), once per
-      // request, and the key value never reaches the log.
-      if (
-        upstreamRes.status === 429 &&
-        !triedByok &&
-        config.defaultZenKey &&
-        auth !== `Bearer ${config.defaultZenKey}` &&
-        exhaustedFreeVerdict(upstreamRes.status, lastErr)
-      ) {
-        triedByok = true
-        auth = `Bearer ${config.defaultZenKey}`
-        log(`   exhausted free allowance on ${model} — same attempt once under BYOK (${maskKey(config.defaultZenKey)})`)
-        attempt--
-        continue
+      // attempt under the next configured key before the chain moves on. Same
+      // attempt budget (attempt-- mirrors the 401 fallback above), and the key
+      // value never reaches the log.
+      if (upstreamRes.status === 429 && exhaustedFreeVerdict(upstreamRes.status, lastErr)) {
+        const next = nextZenAuth(auth, triedZenKeys)
+        if (next) {
+          auth = next
+          log(`   exhausted free allowance on ${model} — same attempt under the next Zen key (${maskKey(next.slice(7))})`)
+          attempt--
+          continue
+        }
       }
       // Same spent-allowance verdict with no key to escalate to: the allowance
       // belongs to the minted identity, so mint a new one and retry once.
@@ -2113,9 +2135,9 @@ async function handleChat(req, res, responsesRoute = false) {
   // key (OPENAI_API_KEY=sk-local, or whatever the SDK defaults to), and a
   // configured proxy must not fail just because upstream rejects that string.
   // Only applied when no proxyKey is required, so the proxy key can never leak.
-  const fallbackAuth = config.proxyKey ? null : config.defaultZenKey ? `Bearer ${config.defaultZenKey}` : "Bearer public"
+  const fallbackAuth = config.proxyKey ? null : zenKeys().length ? `Bearer ${zenKeys()[0]}` : "Bearer public"
   let triedFallback = false
-  let triedByok = false
+  let triedZenKeys = new Set()
   let rotatedIdentity = false
   let lastErr = null
   let lastStatus = 502
@@ -2336,22 +2358,18 @@ async function handleChat(req, res, responsesRoute = false) {
         lastErr = { error: { type: "invalid_request_error", message: `upstream returned ${upstreamRes.status}` } }
       }
       lastStatus = upstreamRes.status
-      // Same BYOK escalation as the Anthropic loop: a genuinely spent identity
-      // ("Free usage limit reached") retries the same attempt under the
-      // configured key — once per request, no extra attempt budget, no shared
-      // cooldown ever mistaken for exhausted, key value never logged.
-      if (
-        upstreamRes.status === 429 &&
-        !triedByok &&
-        config.defaultZenKey &&
-        auth !== `Bearer ${config.defaultZenKey}` &&
-        exhaustedFreeVerdict(upstreamRes.status, lastErr)
-      ) {
-        triedByok = true
-        auth = `Bearer ${config.defaultZenKey}`
-        log(`   exhausted free allowance on ${model} — same attempt once under BYOK (${maskKey(config.defaultZenKey)})`)
-        attempt--
-        continue
+      // Same key escalation as the Anthropic loop: a genuinely spent identity
+      // ("Free usage limit reached") retries the same attempt under the next
+      // configured key — no extra attempt budget, no shared cooldown ever
+      // mistaken for exhausted, key value never logged.
+      if (upstreamRes.status === 429 && exhaustedFreeVerdict(upstreamRes.status, lastErr)) {
+        const next = nextZenAuth(auth, triedZenKeys)
+        if (next) {
+          auth = next
+          log(`   exhausted free allowance on ${model} — same attempt under the next Zen key (${maskKey(next.slice(7))})`)
+          attempt--
+          continue
+        }
       }
       // Same spent-allowance verdict with no key to escalate to: the allowance
       // belongs to the minted identity, so mint a new one and retry once.
@@ -3260,7 +3278,7 @@ function responsesRequest(body, model, isStream) {
 function probeAuthHeader() {
   const mode = String(config.probeAuth ?? "auto").toLowerCase()
   if (mode === "anonymous") return "Bearer public"
-  if (config.defaultZenKey) return `Bearer ${config.defaultZenKey}`
+  if (zenKeys().length) return `Bearer ${zenKeys()[0]}`
   if (mode === "key") return "Bearer public" // no key configured; anonymous is all we can do
   return "Bearer public"
 }
@@ -4221,6 +4239,17 @@ async function handleApiConfig(req, res) {
       if (cleaned.defaultZenKey === sanitize({ defaultZenKey: config.defaultZenKey }).defaultZenKey) {
         cleaned.defaultZenKey = config.defaultZenKey
       }
+      if (Array.isArray(cleaned.zenKeys)) {
+        // The dashboard reads masked keys back and PUTs them unchanged: a
+        // submitted value that is exactly an existing key's mask means "keep
+        // that key", not a new key made of bullets.
+        const current = Array.isArray(config.zenKeys) ? config.zenKeys : []
+        const byMask = new Map(current.map((k) => [maskKey(k), k]))
+        cleaned.zenKeys = cleaned.zenKeys
+          .map((k) => (typeof k === "string" && byMask.has(k) ? byMask.get(k) : k))
+          .filter((k) => typeof k === "string" && k.trim())
+          .map((k) => k.trim())
+      }
       if (!Array.isArray(cleaned.fallbackModels)) {
         cleaned.fallbackModels = config.fallbackModels
       } else {
@@ -4270,7 +4299,7 @@ async function handleStatus(req, res) {
   for (const [m, c] of requestStats.perMinute) {
     if (minute - m <= 5) last5m += c
   }
-  const authMode = config.defaultZenKey ? (config.proxyKey ? "proxy+byok" : "byok") : config.proxyKey ? "proxy" : "public"
+  const authMode = zenKeys().length ? (config.proxyKey ? "proxy+byok" : "byok") : config.proxyKey ? "proxy" : "public"
   json(res, 200, {
     uptime: Math.floor(process.uptime()),
     upstreamOk: cache.ok,
@@ -4279,7 +4308,7 @@ async function handleStatus(req, res) {
     uaAutoVersion: uaAutoState.version,
     defaultModel: config.defaultModel,
     effectiveDefault: effectiveDefault(),
-    auth: { mode: authMode, zenKey: maskKey(config.defaultZenKey), proxyKey: !!config.proxyKey },
+    auth: { mode: authMode, zenKey: maskKey(zenKeys()[0] ?? ""), zenKeys: zenKeys().length, proxyKey: !!config.proxyKey },
     responsesModels: [...(config.responsesModels ?? [])],
     rateLimit: { max: config.rateLimitMax, windowMs: config.rateLimitWindowMs },
     probeAuth: config.probeAuth ?? "auto",
@@ -4683,6 +4712,8 @@ export {
   identityFor,
   remintIdentity,
   latestToolValues,
+  zenKeys,
+  nextZenAuth,
   sessionFor,
   SESSION_MAX_AGE_MS,
   MAX_BODY,

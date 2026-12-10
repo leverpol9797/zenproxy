@@ -220,6 +220,13 @@ describe("authForUpstream", () => {
     assert.equal(zp.authForUpstream(req), "Bearer zen-123")
   })
 
+  test("the key list is used before the legacy single key", () => {
+    zp.saveConfig({ zenKeys: ["k-list-1", "k-list-2"], defaultZenKey: "k-legacy" })
+    assert.deepEqual(zp.zenKeys(), ["k-list-1", "k-list-2", "k-legacy"], "list order first, legacy after, no duplicates")
+    assert.equal(zp.authForUpstream(mockReq({ headers: {} })), "Bearer k-list-1")
+    zp.saveConfig({ zenKeys: [], defaultZenKey: "" })
+  })
+
   test("proxyKey set: wrong bearer rejected", () => {
     zp.saveConfig({ proxyKey: "admin-1" })
     const req = mockReq({ headers: { authorization: "Bearer wrong" } })
@@ -1878,6 +1885,30 @@ describe("exhausted free verdict + BYOK escalation", () => {
     zp.saveConfig({ rotateOnFreeLimit: true })
   })
 
+  test("a spent allowance walks to the next key in the list", async () => {
+    const [m1] = zp.config.fallbackModels
+    const oldFallback = zp.config.fallbackModels
+    zp.saveConfig({ retriesPerModel: 0, fallbackModels: [m1], zenKeys: ["key-1", "key-2"], defaultZenKey: "", retryBackoffMs: 1, rotateOnFreeLimit: false })
+    const auths = []
+    globalThis.fetch = routeFetch([
+      [
+        "/chat/completions",
+        (_u, opts) => {
+          auths.push(opts.headers.authorization)
+          return auths.length === 1
+            ? jsonResponse({ error: { message: PITCH } }, 429)
+            : jsonResponse({ model: m1, choices: [{ message: { role: "assistant", content: "second key" } }] })
+        },
+      ],
+    ])
+    const req = mockReq({ _body: JSON.stringify({ model: m1, messages: [] }) })
+    const res = mockRes()
+    await zp.handleChat(req, res)
+    assert.equal(res.state.status, 200)
+    assert.deepEqual(auths, ["Bearer key-1", "Bearer key-2"], "the first key's spent verdict walks to the second")
+    zp.saveConfig({ zenKeys: [], fallbackModels: oldFallback })
+  })
+
   test("the shared-bucket cooldown never escalates — the chain just walks on", async () => {
     zp.saveConfig({ retriesPerModel: 0, defaultZenKey: "zen-byok-1", retryBackoffMs: 1 })
     const [m1, m2] = zp.config.fallbackModels
@@ -2257,6 +2288,21 @@ describe("handleApiConfig", () => {
     const res = mockRes()
     await zp.handleApiConfig(req, res)
     assert.equal(zp.config.defaultZenKey, "zen-real-abcdef")
+  })
+
+  test("PUT keeps existing zenKeys when the dashboard sends their masks", async () => {
+    zp.saveConfig({ zenKeys: ["oc_sk_real_one", "oc_sk_real_two"] })
+    const masked = zp.sanitize({ zenKeys: zp.config.zenKeys }).zenKeys
+    assert.ok(masked.every((k) => k.includes("••••••")), "the API never returns a real key")
+    const req = mockReq({
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      _body: JSON.stringify({ zenKeys: [masked[0], "oc_sk_new_three"], port: zp.config.port }),
+    })
+    const res = mockRes()
+    await zp.handleApiConfig(req, res)
+    assert.deepEqual(zp.config.zenKeys, ["oc_sk_real_one", "oc_sk_new_three"], "a mask means keep, a new value means replace")
+    zp.saveConfig({ zenKeys: [] })
   })
 
   test('PUT autoSync "0" → false', async () => {

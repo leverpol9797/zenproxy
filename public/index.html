@@ -418,7 +418,9 @@ textarea { resize:vertical; min-height:96px; font-family:var(--mono); font-size:
         <div>
           <label>Default model <span class="hint">(empty = auto-pick healthy free model)</span></label><input id="cfgDefault" type="text">
           <label>Proxy key (empty = open)</label><input id="cfgProxyKey" type="password" autocomplete="new-password">
-          <label>Zen key (byok, optional)</label><input id="cfgZenKey" type="password" autocomplete="new-password">
+          <label>Zen keys (byok, optional)</label>
+          <div id="zenKeyList"></div>
+          <button type="button" onclick="addZenKey()" title="add another key" style="font-size:12px;padding:4px 10px;margin-top:4px">+</button>
           <div class="row" style="gap:8px;margin-top:2px">
             <button type="button" class="primary" onclick="testZenKey()" style="font-size:11px;padding:6px 10px">Test key</button>
             <span class="hint mono" id="cfgAuth"></span>
@@ -472,7 +474,7 @@ textarea { resize:vertical; min-height:96px; font-family:var(--mono); font-size:
 const $ = (id) => document.getElementById(id)
 let key = localStorage.getItem("zpKey") || ""
 let config = null
-let savedZenKeyMasked = ""
+let savedZenKeys = []
 
 function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) }
@@ -708,12 +710,48 @@ async function syncNow() {
   refreshModels()
 }
 
+function zenKeyRow(value = "") {
+  const row = document.createElement("div")
+  row.className = "row"
+  row.style.cssText = "gap:6px;margin-top:4px"
+  const input = document.createElement("input")
+  input.type = "password"
+  input.className = "zenkey-input"
+  input.autocomplete = "new-password"
+  input.value = value
+  input.style.flex = "1"
+  const del = document.createElement("button")
+  del.type = "button"
+  del.textContent = "×"
+  del.title = "remove this key"
+  del.style.cssText = "font-size:12px;padding:4px 8px"
+  del.onclick = () => {
+    row.remove()
+    if (!$("zenKeyList").children.length) addZenKey()
+  }
+  row.append(input, del)
+  return row
+}
+
+function renderZenKeys(keys) {
+  const list = $("zenKeyList")
+  list.innerHTML = ""
+  for (const k of keys.length ? keys : [""]) list.appendChild(zenKeyRow(k))
+}
+
+function addZenKey(value = "") {
+  $("zenKeyList").appendChild(zenKeyRow(value))
+  const inputs = document.querySelectorAll(".zenkey-input")
+  inputs[inputs.length - 1]?.focus()
+}
+
 async function testZenKey() {
   const hint = $("zenKeyHint")
   hint.textContent = "testing…"
-  const zenKey = $("cfgZenKey").value
+  const first = document.querySelector(".zenkey-input")
+  const zenKey = first ? first.value.trim() : ""
   const body = { model: $("cfgDefault").value.trim() || (config && config.fallbackModels ? config.fallbackModels[0] : "") }
-  if (zenKey && zenKey !== savedZenKeyMasked) body.zenKey = zenKey
+  if (zenKey && !savedZenKeys.includes(zenKey)) body.zenKey = zenKey
   try {
     const r = await api("/api/test", { method: "POST", body: JSON.stringify(body) })
     if (r.gated) {
@@ -750,7 +788,8 @@ async function removeModel(m) {
 
 async function populateConfigForm() {
   if (!config) config = (await api("/api/config")).config
-  savedZenKeyMasked = config.defaultZenKey || ""
+  savedZenKeys = [...(config.zenKeys || []), ...(config.defaultZenKey ? [config.defaultZenKey] : [])].filter((k, i, a) => a.indexOf(k) === i)
+  renderZenKeys(savedZenKeys)
   $("cfgHost").value = config.host
   $("cfgPort").value = config.port
   $("cfgUpstream").value = config.upstream
@@ -758,7 +797,6 @@ async function populateConfigForm() {
   $("cfgDefault").value = config.defaultModel
   $("cfgDefault").placeholder = "(auto)"
   $("cfgProxyKey").value = config.proxyKey === "••••••••" ? "" : config.proxyKey
-  $("cfgZenKey").value = savedZenKeyMasked
   $("cfgTimeout").value = config.timeoutMs
   $("cfgFallback").value = JSON.stringify(config.fallbackModels, null, 2)
   $("cfgAliases").value = JSON.stringify(config.modelAliases, null, 2)
@@ -809,7 +847,10 @@ async function saveConfig() {
     rateLimitWindowMs: Number($("cfgRateWindow").value || 60000),
   }
   try { body.responsesModels = JSON.parse($("cfgResponses").value || "[]") } catch { toast("Invalid JSON — responses models", "bad"); return }
-  if ($("cfgZenKey").value !== savedZenKeyMasked) body.defaultZenKey = $("cfgZenKey").value
+  body.zenKeys = [...document.querySelectorAll(".zenkey-input")].map((i) => i.value.trim()).filter(Boolean)
+  // The list is the one source now; the legacy single key is cleared so it
+  // cannot resurrect a key the user removed.
+  body.defaultZenKey = ""
   try {
     await api("/api/config", { method: "PUT", body: JSON.stringify(body) })
     toast("Saved & applied")
